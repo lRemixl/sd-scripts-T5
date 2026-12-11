@@ -14,12 +14,12 @@ accelerate launch --num_processes 1 sdxl_train.py --config_file your-finetune.to
 
 ```toml
 latent_dino_encoder = "/path/to/latent-dinov3-v2.safetensors"
-latent_dino_weight = 0.1
+latent_dino_weight = 2.0
 latent_dino_patch_weight = 1.0
 latent_dino_cls_weight = 0.0
 latent_dino_schedule = "signal_power"
 latent_dino_sigma_power = 2.0
-latent_dino_sigma_max = 0.6
+latent_dino_sigma_max = 0.75
 latent_dino_batch_size = 1
 latent_dino_checkpointing = true
 ```
@@ -73,10 +73,7 @@ supervision given the current encoder's weaker CLS agreement. FM remains present
 for every sample. Dataset sample weights also apply to the auxiliary loss.
 The denominator is the original batch size, not the active subset size.
 
-- `latent_dino_weight = 0.0`: baseline, no checkpoint loading/extra compute.
-- Start experiment B at `0.1` as a hypothesis, and compare with `0.03` if the
-  auxiliary term hurts pose following or detail. Loss values alone do not set
-  the appropriate relative gradient strength.
+- `latent_dino_weight = 2.0'
 - `latent_dino_schedule = "signal_power"`: `(1-sigma)^power`, default power 2.
 - `"constant"`: no attenuation inside the active interval.
 - `"cutoff_power"`: `max(0,1-sigma/sigma_max)^power`, reaching zero at the cutoff.
@@ -103,32 +100,5 @@ full/network path and ordinary CLIP conditioning. Full-image loss is required.
 The encoder stays outside optimizers, saved model tensors, and inference.
 Set weight zero to disable it without loading the checkpoint or consuming RNG.
 
-## Fair comparison before publishing a release preset
-
-Run A with weight 0; run B with weight 0.1 and distinct output names/directories.
-Keep data, captions, base checkpoint, LoRA rank, timestep distribution, LR,
-effective batch, seed, and step budget identical. Compare checkpoints at equal
-optimizer steps AND elapsed wall time; the auxiliary encoder costs time. Use
-several seeds before concluding that convergence is faster.
-
-Track `latent_dino/fm`, `latent_dino/weighted`, patch/CLS distances, active
-fraction, and schedule mean. `latent_dino/fm` is the base loss before the new
-auxiliary loss (the example disables other auxiliaries). Training loss is not
-directly comparable between A and B because their objectives differ.
-
-Evaluate held-out images/poses and prompts with fixed generation seeds. Compare
-character identity, prompt adherence, outfit control, diversity, and artifacts.
-Use real DINO/RGB inspection or another independent measure in addition to the
-surrogate being optimized; a LoRA can exploit its feature blind spots. Measure
-peak VRAM and step time on the GPU you intend to advertise. Only then publish
-the preset's observed speed, VRAM, and quality claims.
-
-Pyramid training noise can be enabled alongside this loss; its selected noise is
-used consistently in RF interpolation and the velocity target. See
-[pyramid controls](multires_noise.md). Input-only perturbation retains its
 existing velocity target; the perceptual term reconstructs from the actual model
 input, including any enabled perturbation.
-
-The frozen loss rejects an all-zero input-stem checkpoint, because that encoder
-cannot depend on its input and supplies no perceptual training gradient. Normal
-encoder loading remains available for inspection. V1 checkpoints are rejected.
