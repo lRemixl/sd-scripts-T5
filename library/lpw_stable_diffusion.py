@@ -9,7 +9,8 @@ import numpy as np
 import PIL.Image
 import torch
 from packaging import version
-from transformers import CLIPFeatureExtractor, CLIPTextModel, CLIPTokenizer, CLIPVisionModelWithProjection
+from transformers import CLIPFeatureExtractor, CLIPTokenizer, CLIPVisionModelWithProjection
+from library.transformers_compat import CLIPTextModel
 
 import diffusers
 from diffusers import SchedulerMixin, StableDiffusionPipeline

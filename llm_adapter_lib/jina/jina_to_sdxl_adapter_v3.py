@@ -115,8 +115,10 @@ class JinaToSDXLAdapterV3(nn.Module):
         dropout: float = 0.0,
         max_seq_len: int = 1024,
         layer_mix_init: str = "uniform",
+        fp32_compute: bool = False,
     ):
         super().__init__()
+        self.fp32_compute = bool(fp32_compute)
         # layer_mix_init is retained as a deprecated, intentionally unused
         # argument so existing training configs continue to parse.
         del layer_mix_init
@@ -184,6 +186,21 @@ class JinaToSDXLAdapterV3(nn.Module):
         return hidden_states.masked_fill(~valid_mask.unsqueeze(-1), 0)
 
     def forward(
+        self,
+        jina_hidden_states_selected_layers: torch.Tensor,
+        jina_mean_pooled_state: torch.Tensor,
+        attention_mask: torch.Tensor = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Keep the guard inside the module so it also overrides Accelerate's
+        # forward autocast wrapper and is captured by adapter-only compilation.
+        if self.fp32_compute:
+            with torch.autocast(device_type=jina_hidden_states_selected_layers.device.type, enabled=False):
+                return self._forward_impl(
+                    jina_hidden_states_selected_layers.float(), jina_mean_pooled_state.float(), attention_mask
+                )
+        return self._forward_impl(jina_hidden_states_selected_layers, jina_mean_pooled_state, attention_mask)
+
+    def _forward_impl(
         self,
         jina_hidden_states_selected_layers: torch.Tensor,
         jina_mean_pooled_state: torch.Tensor,
@@ -273,4 +290,3 @@ def missing_or_mismatched_v3_keys(
         elif tuple(value.shape) != tuple(target.shape):
             missing.append(key)
     return missing
-

@@ -89,7 +89,8 @@ from diffusers import (
 from einops import rearrange
 from tqdm import tqdm
 from torchvision import transforms
-from transformers import CLIPTextModel, CLIPTokenizer, CLIPModel, CLIPTextConfig
+from transformers import CLIPTokenizer, CLIPModel, CLIPTextConfig
+from library.transformers_compat import CLIPTextModel
 import PIL
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo

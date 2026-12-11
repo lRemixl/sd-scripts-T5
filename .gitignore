@@ -37,3 +37,7 @@ launch_all_train.sh
 .gitignore
 sizes.json
 launch_all_train.sh
+
+.validation/
+.pytest_cache/
+**/.cache/caption_targets/

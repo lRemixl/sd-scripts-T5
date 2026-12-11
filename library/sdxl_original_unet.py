@@ -439,6 +439,18 @@ class CrossAttention(nn.Module):
         return tensor
 
     def forward(self, hidden_states, context=None, mask=None):
+        if mask is not None:
+            query = self.to_q(hidden_states)
+            source = hidden_states if context is None else context
+            key, value = self.to_k(source), self.to_v(source)
+            batch, length, _ = query.shape
+            q, k, v = [tensor.reshape(batch, -1, self.heads, tensor.shape[-1] // self.heads).transpose(1, 2) for tensor in (query, key, value)]
+            valid = mask.to(device=q.device, dtype=torch.bool)
+            if valid.ndim != 2 or valid.shape != (batch, key.shape[1]):
+                raise ValueError("Cross-attention mask must have shape [batch, context length]")
+            output = F.scaled_dot_product_attention(q, k, v, attn_mask=valid[:, None, None, :])
+            return self.to_out[0](output.transpose(1, 2).reshape(batch, length, -1))
+
         if self.use_memory_efficient_attention_xformers:
             return self.forward_memory_efficient_xformers(hidden_states, context, mask)
         if self.use_memory_efficient_attention_mem_eff:
@@ -455,14 +467,14 @@ class CrossAttention(nn.Module):
         key = self.reshape_heads_to_batch_dim(key)
         value = self.reshape_heads_to_batch_dim(value)
 
-        hidden_states = self._attention(query, key, value, mask)
+        hidden_states = self._attention(query, key, value)
 
         # linear proj
         hidden_states = self.to_out[0](hidden_states)
         # hidden_states = self.to_out[1](hidden_states)     # no dropout
         return hidden_states
 
-    def _attention(self, query, key, value, mask=None):
+    def _attention(self, query, key, value):
         if self.upcast_attention:
             query = query.float()
             key = key.float()
@@ -474,18 +486,6 @@ class CrossAttention(nn.Module):
             beta=0,
             alpha=self.scale,
         )
-        if mask is not None:
-            if mask.dim() == 4:
-                mask = mask[:, 0, 0, :]
-            if mask.dim() != 2:
-                raise ValueError(f"cross-attention mask must be [B, K], got {tuple(mask.shape)}")
-            mask = mask.to(device=attention_scores.device, dtype=torch.bool)
-            heads = query.shape[0] // mask.shape[0]
-            expanded_mask = mask.repeat_interleave(heads, dim=0)[:, None, :]
-            attention_scores.masked_fill_(
-                ~expanded_mask,
-                -torch.finfo(attention_scores.dtype).max,
-            )
         attention_probs = attention_scores.softmax(dim=-1)
 
         # cast back to the original dtype
@@ -557,10 +557,6 @@ class CrossAttention(nn.Module):
         q, k, v = map(lambda t: rearrange(t, "b n (h d) -> b h n d", h=h), (q_in, k_in, v_in))
         del q_in, k_in, v_in
 
-        if mask is not None:
-            if mask.dim() == 2:
-                mask = mask[:, None, None, :]
-            mask = mask.to(device=q.device, dtype=torch.bool)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False)
 
         out = rearrange(out, "b h n d -> b n (h d)", h=h)
@@ -665,11 +661,7 @@ class BasicTransformerBlock(nn.Module):
 
         # 2. Cross-Attention
         norm_hidden_states = self.norm2(hidden_states)
-        hidden_states = self.attn2(
-            norm_hidden_states,
-            context=context,
-            mask=cross_attention_mask,
-        ) + hidden_states
+        hidden_states = self.attn2(norm_hidden_states, context=context, mask=cross_attention_mask) + hidden_states
 
         # 3. Feed-forward
         hidden_states = self.ff(self.norm3(hidden_states)) + hidden_states
@@ -687,12 +679,7 @@ class BasicTransformerBlock(nn.Module):
                 return custom_forward
 
             output = torch.utils.checkpoint.checkpoint(
-                create_custom_forward(self.forward_body),
-                hidden_states,
-                context,
-                timestep,
-                cross_attention_mask,
-                use_reentrant=USE_REENTRANT,
+                create_custom_forward(self.forward_body), hidden_states, context, timestep, cross_attention_mask, use_reentrant=USE_REENTRANT
             )
         else:
             output = self.forward_body(hidden_states, context, timestep, cross_attention_mask)
@@ -755,13 +742,7 @@ class Transformer2DModel(nn.Module):
         for transformer in self.transformer_blocks:
             transformer.set_use_sdpa(sdpa)
 
-    def forward(
-        self,
-        hidden_states,
-        encoder_hidden_states=None,
-        timestep=None,
-        cross_attention_mask=None,
-    ):
+    def forward(self, hidden_states, encoder_hidden_states=None, timestep=None, cross_attention_mask=None):
         # 1. Input
         batch, _, height, weight = hidden_states.shape
         residual = hidden_states
@@ -778,12 +759,7 @@ class Transformer2DModel(nn.Module):
 
         # 2. Blocks
         for block in self.transformer_blocks:
-            hidden_states = block(
-                hidden_states,
-                context=encoder_hidden_states,
-                timestep=timestep,
-                cross_attention_mask=cross_attention_mask,
-            )
+            hidden_states = block(hidden_states, context=encoder_hidden_states, timestep=timestep, cross_attention_mask=cross_attention_mask)
 
         # 3. Output
         if not self.use_linear_projection:
@@ -1108,7 +1084,6 @@ class SdxlUNet2DConditionModel(nn.Module):
     # endregion
 
     def forward(self, x, timesteps=None, context=None, y=None, **kwargs):
-        cross_attention_mask = kwargs.get("cross_attention_mask", None)
         # broadcast timesteps to batch dimension
         timesteps = timesteps.expand(x.shape[0])
 
@@ -1129,7 +1104,7 @@ class SdxlUNet2DConditionModel(nn.Module):
                 if isinstance(layer, ResnetBlock2D):
                     x = layer(x, emb)
                 elif isinstance(layer, Transformer2DModel):
-                    x = layer(x, context, cross_attention_mask=cross_attention_mask)
+                    x = layer(x, context, cross_attention_mask=kwargs.get("cross_attention_mask"))
                 else:
                     x = layer(x)
             return x
@@ -1198,7 +1173,6 @@ class InferSdxlUNet2DConditionModel:
         current implementation is a copy of `SdxlUNet2DConditionModel.forward()` with Deep Shrink.
         """
         _self = self.delegate
-        cross_attention_mask = kwargs.get("cross_attention_mask", None)
 
         # broadcast timesteps to batch dimension
         timesteps = timesteps.expand(x.shape[0])
@@ -1220,7 +1194,7 @@ class InferSdxlUNet2DConditionModel:
                 if isinstance(layer, ResnetBlock2D):
                     x = layer(x, emb)
                 elif isinstance(layer, Transformer2DModel):
-                    x = layer(x, context, cross_attention_mask=cross_attention_mask)
+                    x = layer(x, context, cross_attention_mask=kwargs.get("cross_attention_mask"))
                 else:
                     x = layer(x)
             return x

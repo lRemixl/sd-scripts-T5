@@ -59,9 +59,38 @@ def add_config_arguments(parser: argparse.ArgumentParser):
 
 @dataclass
 class BaseSubsetParams:
+    caption_format: str = "tags"
+    artist_balance_repeats: Union[bool, int] = False
+    move_tags_to_front_for_long_captions: bool = False
+    preserve_anatomy_labels_on_dropout: bool = False
+    anatomy_specific_tags: Optional[Union[str, List[str]]] = None
+    use_merged_captions: bool = False
+    merged_caption_suffix: str = train_util.MERGED_CAPTION_SUFFIX
+    merged_caption_mode_weights: str = train_util.MERGED_CAPTION_DEFAULT_MODE_WEIGHTS
+    merged_caption_section_dropout: str = train_util.MERGED_CAPTION_DEFAULT_SECTION_DROPOUT
+    enable_nlp_caption_filter: bool = False
+    nlp_caption_filter_terms: str = ''
+    merged_caption_extra_tags: str = ''
+    merged_caption_field_preset: str = ''
+    merged_caption_field_exclude: str = ''
+    merged_caption_field_weights: str = ''
+    merged_caption_sparse_tag_min: int = 8
+    merged_caption_sparse_tag_max: int = 24
+    merged_caption_sparse_protected_tags: str = ''
+    merged_caption_brief_max_words: int = 40
+    merged_caption_brief_max_sentences: int = 2
+    merged_caption_nlp_shuffle: str = 'legacy'
+    merged_caption_nlp_dropout_unit: str = 'legacy'
+    merged_caption_nlp_header_dropout: float = 0.0
+    merged_caption_target_proportions: str = ''
+    merged_caption_target_cache_dir: str = ''
+    merged_caption_target_tolerance: float = 0.005
+    artist_tag_dropout_rate: Optional[float] = None
+    artist_tag_format: str = "@ {artist}"
+    enable_artist_conditioning_library: bool = False
+    remove_filter: Optional[List[dict]] = None
     image_dir: Optional[str] = None
     num_repeats: int = 1
-    artist_balance_repeats: Union[bool, int] = False
     shuffle_caption: bool = False
     caption_separator: str = (",",)
     keep_tokens: int = 0
@@ -77,7 +106,6 @@ class BaseSubsetParams:
     caption_dropout_rate: float = 0.0
     caption_dropout_every_n_epochs: int = 0
     caption_tag_dropout_rate: float = 0.0
-    artist_tag_dropout_rate: float = 0.0
     token_warmup_min: int = 1
     token_warmup_step: float = 0
 
@@ -107,6 +135,7 @@ class ControlNetSubsetParams(BaseSubsetParams):
 
 @dataclass
 class BaseDatasetParams:
+    natural_language_caption_loss_weight: float = 1.0
     tokenizer: Union[CLIPTokenizer, List[CLIPTokenizer]] = None
     max_token_length: int = None
     resolution: Optional[Tuple[int, int]] = None
@@ -187,11 +216,41 @@ class ConfigSanitizer:
 
     # subset schema
     SUBSET_ASCENDABLE_SCHEMA = {
+        "caption_format": Any("auto", "tags", "nlp"),
+        'artist_balance_repeats': Any(bool, int),
+        'enable_artist_conditioning_library': bool,
+        'move_tags_to_front_for_long_captions': bool,
+        'preserve_anatomy_labels_on_dropout': bool,
+        'anatomy_specific_tags': Any(str, [str]),
+        'use_merged_captions': bool,
+        'merged_caption_suffix': str,
+        'merged_caption_mode_weights': str,
+        'merged_caption_section_dropout': str,
+        'enable_nlp_caption_filter': bool,
+        'nlp_caption_filter_terms': str,
+        'merged_caption_extra_tags': str,
+        'merged_caption_field_preset': str,
+        'merged_caption_field_exclude': str,
+        'merged_caption_field_weights': str,
+        'merged_caption_sparse_tag_min': int,
+        'merged_caption_sparse_tag_max': int,
+        'merged_caption_sparse_protected_tags': str,
+        'merged_caption_brief_max_words': int,
+        'merged_caption_brief_max_sentences': int,
+        'merged_caption_nlp_shuffle': str,
+        'merged_caption_nlp_dropout_unit': str,
+        'merged_caption_nlp_header_dropout': Any(float, int),
+        'merged_caption_target_proportions': str,
+        'merged_caption_target_cache_dir': str,
+        'merged_caption_target_tolerance': Any(float, int),
+        'remove_filter': Any([dict], dict),
+        'artist_tag_dropout_rate': Any(float, int),
+        'artist_tag_format': str,
+
         "color_aug": bool,
         "face_crop_aug_range": functools.partial(__validate_and_convert_twodim.__func__, float),
         "flip_aug": bool,
         "num_repeats": int,
-        "artist_balance_repeats": Any(bool, int),
         "random_crop": bool,
         "shuffle_caption": bool,
         "keep_tokens": int,
@@ -209,7 +268,6 @@ class ConfigSanitizer:
         "caption_dropout_every_n_epochs": int,
         "caption_dropout_rate": Any(float, int),
         "caption_tag_dropout_rate": Any(float, int),
-        "artist_tag_dropout_rate": Any(float, int),
     }
     # DB means DreamBooth
     DB_SUBSET_ASCENDABLE_SCHEMA = {
@@ -240,6 +298,7 @@ class ConfigSanitizer:
 
     # datasets schema
     DATASET_ASCENDABLE_SCHEMA = {
+        "natural_language_caption_loss_weight": Any(float, int),
         "batch_size": int,
         "bucket_no_upscale": bool,
         "bucket_reso_steps": int,
@@ -451,6 +510,9 @@ class BlueprintGenerator:
             dataset_blueprints.append(DatasetBlueprint(is_dreambooth, is_controlnet, params, subset_blueprints))
 
         dataset_group_blueprint = DatasetGroupBlueprint(dataset_blueprints)
+        source_config = getattr(argparse_namespace, "dataset_config", None)
+        dataset_group_blueprint._caption_target_base = (Path(source_config).expanduser().resolve().parent
+                                                        if source_config is not None else Path.cwd())
 
         return Blueprint(dataset_group_blueprint)
 
@@ -531,7 +593,6 @@ def generate_dataset_group_by_blueprint(dataset_group_blueprint: DatasetGroupBlu
           image_dir: "{subset.image_dir}"
           image_count: {subset.img_count}
           num_repeats: {subset.num_repeats}
-          artist_balance_repeats: {subset.artist_balance_repeats}
           shuffle_caption: {subset.shuffle_caption}
           keep_tokens: {subset.keep_tokens}
           keep_tokens_separator: {subset.keep_tokens_separator}
@@ -541,7 +602,6 @@ def generate_dataset_group_by_blueprint(dataset_group_blueprint: DatasetGroupBlu
           caption_dropout_rate: {subset.caption_dropout_rate}
           caption_dropout_every_n_epoches: {subset.caption_dropout_every_n_epochs}
           caption_tag_dropout_rate: {subset.caption_tag_dropout_rate}
-          artist_tag_dropout_rate: {subset.artist_tag_dropout_rate}
           caption_prefix: {subset.caption_prefix}
           caption_suffix: {subset.caption_suffix}
           color_aug: {subset.color_aug}
@@ -549,7 +609,10 @@ def generate_dataset_group_by_blueprint(dataset_group_blueprint: DatasetGroupBlu
           face_crop_aug_range: {subset.face_crop_aug_range}
           random_crop: {subset.random_crop}
           token_warmup_min: {subset.token_warmup_min},
-          token_warmup_step: {subset.token_warmup_step},
+          token_warmup_step: {subset.token_warmup_step}
+          caption_format: {subset.caption_format}
+          merged_caption_nlp_header_dropout: {subset.merged_caption_nlp_header_dropout}
+          merged_caption_target_proportions: {subset.merged_caption_target_proportions},
           alpha_mask: {subset.alpha_mask},
       """
                 ),
@@ -585,6 +648,9 @@ def generate_dataset_group_by_blueprint(dataset_group_blueprint: DatasetGroupBlu
     for i, dataset in enumerate(datasets):
         logger.info(f"[Dataset {i}]")
         dataset.make_buckets()
+        if any(getattr(subset, 'merged_caption_target_proportions', '') and subset.num_repeats > 0 for subset in dataset.subsets):
+            from .caption_targets import prepare_dataset_targets
+            prepare_dataset_targets(dataset, getattr(dataset_group_blueprint, '_caption_target_base', Path.cwd()), train_util)
         dataset.set_seed(seed)
 
     return DatasetGroup(datasets)

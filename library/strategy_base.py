@@ -6,7 +6,8 @@ from typing import Any, List, Optional, Tuple, Union, Callable
 
 import numpy as np
 import torch
-from transformers import CLIPTokenizer, CLIPTextModel, CLIPTextModelWithProjection
+from transformers import CLIPTokenizer, CLIPTextModelWithProjection
+from library.transformers_compat import CLIPTextModel
 
 
 # TODO remove circular import by moving ImageInfo to a separate file

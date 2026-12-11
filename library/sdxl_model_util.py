@@ -3,7 +3,8 @@ import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils.modeling import set_module_tensor_to_device
 from safetensors.torch import load_file, save_file
-from transformers import CLIPTextModel, CLIPTextConfig, CLIPTextModelWithProjection, CLIPTokenizer
+from transformers import CLIPTextConfig, CLIPTextModelWithProjection, CLIPTokenizer
+from library.transformers_compat import CLIPTextModel
 from typing import List
 from diffusers import AutoencoderKL, EulerDiscreteScheduler, UNet2DConditionModel
 from library import model_util
@@ -166,7 +167,7 @@ def _load_state_dict_on_device(model, state_dict, device, dtype=None):
     raise RuntimeError("Error(s) in loading state_dict for {}:\n\t{}".format(model.__class__.__name__, "\n\t".join(error_msgs)))
 
 
-def load_models_from_sdxl_checkpoint(model_version, ckpt_path, map_location, dtype=None, disable_mmap=False):
+def load_models_from_sdxl_checkpoint(model_version, ckpt_path, map_location, dtype=None, disable_mmap=False, skip_text_encoders=False):
     # model_version is reserved for future use
     # dtype is used for full_fp16/bf16 integration. Text Encoder will remain fp32, because it runs on CPU when caching
 
@@ -194,6 +195,11 @@ def load_models_from_sdxl_checkpoint(model_version, ckpt_path, map_location, dty
             global_step = 0
         checkpoint = None
 
+    if not skip_text_encoders:
+        for prefix, name in (("conditioner.embedders.0.transformer.", "CLIP-L"), ("conditioner.embedders.1.model.", "CLIP-G")):
+            if not any(key.startswith(prefix) for key in state_dict):
+                raise ValueError(f"Checkpoint is missing {name}; use --adapter_jina for CLIP-free conditioning")
+
     # U-Net
     logger.info("building U-Net")
     with init_empty_weights():
@@ -207,81 +213,83 @@ def load_models_from_sdxl_checkpoint(model_version, ckpt_path, map_location, dty
     info = _load_state_dict_on_device(unet, unet_sd, device=map_location, dtype=dtype)
     logger.info(f"U-Net: {info}")
 
-    # Text Encoders
-    logger.info("building text encoders")
+    text_model1 = text_model2 = logit_scale = None
+    if not skip_text_encoders:
+        # Text Encoders
+        logger.info("building text encoders")
 
-    # Text Encoder 1 is same to Stability AI's SDXL
-    text_model1_cfg = CLIPTextConfig(
-        vocab_size=49408,
-        hidden_size=768,
-        intermediate_size=3072,
-        num_hidden_layers=12,
-        num_attention_heads=12,
-        max_position_embeddings=77,
-        hidden_act="quick_gelu",
-        layer_norm_eps=1e-05,
-        dropout=0.0,
-        attention_dropout=0.0,
-        initializer_range=0.02,
-        initializer_factor=1.0,
-        pad_token_id=1,
-        bos_token_id=0,
-        eos_token_id=2,
-        model_type="clip_text_model",
-        projection_dim=768,
-        # torch_dtype="float32",
-        # transformers_version="4.25.0.dev0",
-        attn_implementation="eager",
-    )
-    with init_empty_weights():
-        text_model1 = CLIPTextModel._from_config(text_model1_cfg)
+        # Text Encoder 1 is same to Stability AI's SDXL
+        text_model1_cfg = CLIPTextConfig(
+            vocab_size=49408,
+            hidden_size=768,
+            intermediate_size=3072,
+            num_hidden_layers=12,
+            num_attention_heads=12,
+            max_position_embeddings=77,
+            hidden_act="quick_gelu",
+            layer_norm_eps=1e-05,
+            dropout=0.0,
+            attention_dropout=0.0,
+            initializer_range=0.02,
+            initializer_factor=1.0,
+            pad_token_id=1,
+            bos_token_id=0,
+            eos_token_id=2,
+            model_type="clip_text_model",
+            projection_dim=768,
+            # torch_dtype="float32",
+            # transformers_version="4.25.0.dev0",
+            attn_implementation="eager",
+        )
+        with init_empty_weights():
+            text_model1 = CLIPTextModel._from_config(text_model1_cfg)
 
-    # Text Encoder 2 is different from Stability AI's SDXL. SDXL uses open clip, but we use the model from HuggingFace.
-    # Note: Tokenizer from HuggingFace is different from SDXL. We must use open clip's tokenizer.
-    text_model2_cfg = CLIPTextConfig(
-        vocab_size=49408,
-        hidden_size=1280,
-        intermediate_size=5120,
-        num_hidden_layers=32,
-        num_attention_heads=20,
-        max_position_embeddings=77,
-        hidden_act="gelu",
-        layer_norm_eps=1e-05,
-        dropout=0.0,
-        attention_dropout=0.0,
-        initializer_range=0.02,
-        initializer_factor=1.0,
-        pad_token_id=1,
-        bos_token_id=0,
-        eos_token_id=2,
-        model_type="clip_text_model",
-        projection_dim=1280,
-        # torch_dtype="float32",
-        # transformers_version="4.25.0.dev0",
-        attn_implementation="eager",
-    )
-    with init_empty_weights():
-        text_model2 = CLIPTextModelWithProjection(text_model2_cfg)
+        # Text Encoder 2 is different from Stability AI's SDXL. SDXL uses open clip, but we use the model from HuggingFace.
+        # Note: Tokenizer from HuggingFace is different from SDXL. We must use open clip's tokenizer.
+        text_model2_cfg = CLIPTextConfig(
+            vocab_size=49408,
+            hidden_size=1280,
+            intermediate_size=5120,
+            num_hidden_layers=32,
+            num_attention_heads=20,
+            max_position_embeddings=77,
+            hidden_act="gelu",
+            layer_norm_eps=1e-05,
+            dropout=0.0,
+            attention_dropout=0.0,
+            initializer_range=0.02,
+            initializer_factor=1.0,
+            pad_token_id=1,
+            bos_token_id=0,
+            eos_token_id=2,
+            model_type="clip_text_model",
+            projection_dim=1280,
+            # torch_dtype="float32",
+            # transformers_version="4.25.0.dev0",
+            attn_implementation="eager",
+        )
+        with init_empty_weights():
+            text_model2 = CLIPTextModelWithProjection(text_model2_cfg)
 
-    logger.info("loading text encoders from checkpoint")
-    te1_sd = {}
-    te2_sd = {}
-    for k in list(state_dict.keys()):
-        if k.startswith("conditioner.embedders.0.transformer."):
-            te1_sd[k.replace("conditioner.embedders.0.transformer.", "")] = state_dict.pop(k)
-        elif k.startswith("conditioner.embedders.1.model."):
-            te2_sd[k] = state_dict.pop(k)
+        logger.info("loading text encoders from checkpoint")
+        te1_sd = {}
+        te2_sd = {}
+        for k in list(state_dict.keys()):
+            if k.startswith("conditioner.embedders.0.transformer."):
+                te1_sd[k.replace("conditioner.embedders.0.transformer.", "")] = state_dict.pop(k)
+            elif k.startswith("conditioner.embedders.1.model."):
+                te2_sd[k] = state_dict.pop(k)
 
-    # 最新の transformers では position_ids を含むとエラーになるので削除 / remove position_ids for latest transformers
-    if "text_model.embeddings.position_ids" in te1_sd:
-        te1_sd.pop("text_model.embeddings.position_ids")
+        # 最新の transformers では position_ids を含むとエラーになるので削除 / remove position_ids for latest transformers
+        if "text_model.embeddings.position_ids" in te1_sd:
+            te1_sd.pop("text_model.embeddings.position_ids")
 
-    info1 = _load_state_dict_on_device(text_model1, te1_sd, device=map_location)  # remain fp32
-    logger.info(f"text encoder 1: {info1}")
+        info1 = _load_state_dict_on_device(text_model1, te1_sd, device=map_location)  # remain fp32
+        logger.info(f"text encoder 1: {info1}")
 
-    converted_sd, logit_scale = convert_sdxl_text_encoder_2_checkpoint(te2_sd, max_length=77)
-    info2 = _load_state_dict_on_device(text_model2, converted_sd, device=map_location)  # remain fp32
-    logger.info(f"text encoder 2: {info2}")
+        converted_sd, logit_scale = convert_sdxl_text_encoder_2_checkpoint(te2_sd, max_length=77)
+        info2 = _load_state_dict_on_device(text_model2, converted_sd, device=map_location)  # remain fp32
+        logger.info(f"text encoder 2: {info2}")
 
     # prepare vae
     logger.info("building VAE")
@@ -503,10 +511,10 @@ def save_stable_diffusion_checkpoint(
     # Convert the UNet model
     update_sd("model.diffusion_model.", unet.state_dict())
 
-    # External-conditioning checkpoints (for example Jina plus its adapter)
-    # intentionally contain no SDXL CLIP towers.
+    # Convert the text encoders
     if text_encoder1 is not None:
         update_sd("conditioner.embedders.0.transformer.", text_encoder1.state_dict())
+
     if text_encoder2 is not None:
         text_enc2_dict = convert_text_encoder_2_state_dict_to_sdxl(text_encoder2.state_dict(), logit_scale)
         update_sd("conditioner.embedders.1.model.", text_enc2_dict)

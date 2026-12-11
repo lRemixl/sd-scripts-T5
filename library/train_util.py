@@ -1,3 +1,8 @@
+from library import latent_tar
+from library import caption_processing
+from library.caption_processing import *
+FLOW_OT_COSTS = ("cosine", "squared_euclidean")
+from library.flow_training import *
 # common functions for training
 
 import argparse
@@ -28,7 +33,6 @@ import os
 import random
 import hashlib
 import subprocess
-import unicodedata
 from io import BytesIO
 import toml
 
@@ -42,7 +46,8 @@ init_ipex()
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Optimizer
 from torchvision import transforms
-from transformers import CLIPTokenizer, CLIPTextModel, CLIPTextModelWithProjection
+from transformers import CLIPTokenizer, CLIPTextModelWithProjection
+from library.transformers_compat import CLIPTextModel
 import transformers
 from diffusers.optimization import (
     SchedulerType as DiffusersSchedulerType,
@@ -143,230 +148,6 @@ IMAGE_TRANSFORMS = transforms.Compose(
 
 TEXT_ENCODER_OUTPUTS_CACHE_SUFFIX = "_te_outputs.npz"
 
-ARTIST_TAG_PREFIXES = ("@ ", "by ")
-
-NATURAL_LANGUAGE_CAPTION_MD_FORMATS = ("_min_individual_md", "_character_thoughts", "_comic_md", "_long_thoughts")
-NATURAL_LANGUAGE_CAPTION_JSON_FORMATS = ("_min_individual_json", "_json_names", "_json_no_names")
-NATURAL_LANGUAGE_CAPTION_TEXT_FORMATS = ("_short", "_long_names", "_long_no_names")
-NATURAL_LANGUAGE_CAPTION_FORMATS = (
-    NATURAL_LANGUAGE_CAPTION_MD_FORMATS
-    + NATURAL_LANGUAGE_CAPTION_JSON_FORMATS
-    + NATURAL_LANGUAGE_CAPTION_TEXT_FORMATS
-)
-
-
-def natural_language_caption_format(absolute_path: str) -> Optional[str]:
-    """Return the natural-language format suffix encoded in an image filename."""
-    filename = os.path.basename(str(absolute_path or ""))
-    name_no_ext = os.path.splitext(filename)[0]
-    return next((fmt for fmt in NATURAL_LANGUAGE_CAPTION_FORMATS if name_no_ext.endswith(fmt)), None)
-
-
-def is_natural_language_caption_path(absolute_path: str) -> bool:
-    return natural_language_caption_format(absolute_path) is not None
-
-
-def is_artist_style_tag(token: str) -> bool:
-    normalized = str(token or "").strip().casefold()
-    return any(normalized.startswith(prefix) and normalized != prefix.strip() for prefix in ARTIST_TAG_PREFIXES)
-
-
-def extract_balance_artist_tags(caption: str, caption_separator: str = ",") -> List[str]:
-    """Return normalized ``@ artist`` tags used by subset repeat balancing."""
-    if not caption:
-        return []
-
-    separators = {",", "\n"}
-    if caption_separator:
-        separators.add(str(caption_separator))
-    split_pattern = "|".join(re.escape(separator) for separator in sorted(separators, key=len, reverse=True))
-
-    artists = set()
-    for unit in re.split(split_pattern, str(caption)):
-        unit = unit.strip()
-        match = re.search(r"(?i)(?:^|[.!?]\s+)(@\s+[^,\n]+?)\s*$", unit)
-        if not match:
-            continue
-        artist_name = unicodedata.normalize("NFKC", match.group(1)[1:])
-        artist_name = re.sub(r"\s+", " ", artist_name).strip().casefold()
-        if artist_name and artist_name != "@":
-            artists.add("@ " + artist_name)
-    return sorted(artists)
-
-
-def _replace_natural_language_wildcards(caption: str) -> str:
-    replacer1 = "__SD_SCRIPTS_ESCAPED_OPEN_BRACE__"
-    replacer2 = "__SD_SCRIPTS_ESCAPED_CLOSE_BRACE__"
-    while replacer1 in caption or replacer2 in caption:
-        replacer1 += "_"
-        replacer2 += "_"
-    caption = caption.replace("{{", replacer1).replace("}}", replacer2)
-    caption = re.sub(r"\{([^}]+)\}", lambda match: random.choice(match.group(1).split("|")), caption)
-    return caption.replace(replacer1, "{").replace(replacer2, "}")
-
-
-def _extract_natural_language_tags(text: str) -> Tuple[str, str]:
-    """Split prose from a trailing booru-style tag field when one is present."""
-    rating_match = re.search(r"(?i)(?<!\w)Rating:", text)
-    if rating_match is not None:
-        rating_idx = rating_match.start()
-    else:
-        marker_pattern = (
-            r"(?im)(?:^|[,\n])\s*"
-            r"(?:masterpiece|best quality|low quality|worst quality|newest|new|oldest|old)"
-            r"(?=\s*(?:,|$))"
-        )
-        marker_matches = list(re.finditer(marker_pattern, text))
-        rating_idx = marker_matches[0].start() if marker_matches else -1
-
-    if rating_idx == -1:
-        artist_matches = list(
-            re.finditer(
-                r"(?i)(?:^|[.!?]\s+|[,\n]\s*)((?:@ |by )[^,\n]+)(?=\s*(?:,|$))",
-                text,
-            )
-        )
-        rating_idx = artist_matches[-1].start(1) if artist_matches else -1
-
-    if rating_idx != -1:
-        boundary = max(text.rfind(".", 0, rating_idx), text.rfind("\n", 0, rating_idx))
-        if boundary != -1:
-            return text[: boundary + 1].strip(), text[boundary + 1 :].strip().lstrip(" ,.-")
-        return "", text.strip()
-
-    last_newline = text.rfind("\n")
-    if last_newline != -1:
-        trailing = text[last_newline + 1 :].strip()
-        if trailing.count(",") >= 1 and not trailing.endswith("."):
-            return text[:last_newline].strip(), trailing
-
-    last_period = text.rfind(".")
-    if last_period != -1:
-        trailing = text[last_period + 1 :].strip()
-        if trailing.count(",") >= 1:
-            return text[: last_period + 1].strip(), trailing
-    return text, ""
-
-
-def _shuffle_natural_language_sentences(text: str, subset) -> str:
-    if not text:
-        return text
-    parts = re.split(r"([.!?]+(?:\s+|$))", text)
-    sentences = [parts[index] + parts[index + 1] for index in range(0, len(parts) - 1, 2)]
-    if len(parts) % 2 != 0 and parts[-1].strip():
-        sentences.append(parts[-1])
-    sentences = [sentence.strip() for sentence in sentences if sentence.strip()]
-    if subset.caption_tag_dropout_rate > 0:
-        sentences = [
-            sentence for sentence in sentences if random.random() >= subset.caption_tag_dropout_rate
-        ]
-    if subset.shuffle_caption:
-        random.shuffle(sentences)
-    return " ".join(sentences)
-
-
-def _shuffle_natural_language_lists_and_paragraphs(text: str, subset) -> str:
-    shuffled_paragraphs = []
-    for paragraph in text.split("\n\n"):
-        paragraph = paragraph.strip()
-        if not paragraph:
-            continue
-        if re.search(r"(?m)^(-\s|\d+\.\s)", paragraph):
-            markers = list(re.finditer(r"(?m)^(-\s|\d+\.\s)", paragraph))
-            preamble = paragraph[: markers[0].start()].strip()
-            preamble = _shuffle_natural_language_sentences(preamble, subset) if preamble else ""
-            items = []
-            for index, match in enumerate(markers):
-                end = markers[index + 1].start() if index + 1 < len(markers) else len(paragraph)
-                items.append(paragraph[match.start() : end].strip())
-            if subset.caption_tag_dropout_rate > 0:
-                items = [item for item in items if random.random() >= subset.caption_tag_dropout_rate]
-            if subset.shuffle_caption:
-                random.shuffle(items)
-            result = ([preamble] if preamble else []) + items
-            if result:
-                shuffled_paragraphs.append("\n".join(result))
-        else:
-            paragraph = _shuffle_natural_language_sentences(paragraph, subset)
-            if paragraph:
-                shuffled_paragraphs.append(paragraph)
-    if subset.shuffle_caption:
-        random.shuffle(shuffled_paragraphs)
-    return "\n\n".join(shuffled_paragraphs)
-
-
-def _shuffle_natural_language_h2(text: str, subset) -> str:
-    headings = list(re.finditer(r"(?m)^##\s+[^\n]+", text))
-    if not headings:
-        return _shuffle_natural_language_lists_and_paragraphs(text, subset)
-    preamble = text[: headings[0].start()].strip()
-    preamble = _shuffle_natural_language_lists_and_paragraphs(preamble, subset) if preamble else ""
-    blocks = []
-    for index, match in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        content = _shuffle_natural_language_lists_and_paragraphs(text[match.end() : end].strip(), subset)
-        blocks.append((match.group(0), content))
-    if subset.shuffle_caption:
-        random.shuffle(blocks)
-    result = [preamble] if preamble else []
-    for heading, content in blocks:
-        if content:
-            result.extend((heading, content))
-    return "\n".join(result)
-
-
-def _shuffle_natural_language_markdown(text: str, subset) -> str:
-    headings = list(re.finditer(r"(?m)^(?:\d+\.\s*)?#\s+(?:\d+\.)?[^\n]+", text))
-    if not headings:
-        return _shuffle_natural_language_h2(text, subset)
-    preamble = text[: headings[0].start()].strip()
-    preamble = _shuffle_natural_language_h2(preamble, subset) if preamble else ""
-    blocks = []
-    for index, match in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        content = _shuffle_natural_language_h2(text[match.end() : end].strip(), subset)
-        blocks.append((match.group(0), content))
-    if subset.shuffle_caption:
-        random.shuffle(blocks)
-    result = [preamble] if preamble else []
-    for heading, content in blocks:
-        if content:
-            result.extend((heading, content))
-    return "\n\n".join(result)
-
-
-def _shuffle_natural_language_json(text: str, subset) -> str:
-    fields = list(re.finditer(r"(?m)^[\w\s_-]+:", text))
-    if not fields:
-        return _shuffle_natural_language_sentences(text, subset)
-    preamble = text[: fields[0].start()].strip()
-    preamble = _shuffle_natural_language_sentences(preamble, subset) if preamble else ""
-    blocks = []
-    for index, match in enumerate(fields):
-        end = fields[index + 1].start() if index + 1 < len(fields) else len(text)
-        value = _shuffle_natural_language_sentences(text[match.end() : end].strip(), subset)
-        if value:
-            blocks.append(f"{match.group(0)} {value}")
-    if subset.shuffle_caption:
-        random.shuffle(blocks)
-    return "\n".join(([preamble] if preamble else []) + blocks)
-
-
-def process_natural_language_caption(subset, caption: str, matched_format: str) -> Tuple[str, str]:
-    """Process structured prose while leaving its trailing tags for the normal tag pipeline."""
-    if subset.enable_wildcard:
-        caption = _replace_natural_language_wildcards(caption)
-    description, tags = _extract_natural_language_tags(caption)
-    if matched_format in NATURAL_LANGUAGE_CAPTION_MD_FORMATS:
-        description = _shuffle_natural_language_markdown(description, subset)
-    elif matched_format in NATURAL_LANGUAGE_CAPTION_JSON_FORMATS:
-        description = _shuffle_natural_language_json(description, subset)
-    elif matched_format == "_short":
-        description = _shuffle_natural_language_sentences(description, subset)
-    else:
-        description = _shuffle_natural_language_lists_and_paragraphs(description, subset)
-    return description, tags
-
 
 class ImageInfo:
     def __init__(self, image_key: str, num_repeats: int, caption: str, is_reg: bool, absolute_path: str) -> None:
@@ -391,84 +172,6 @@ class ImageInfo:
         self.text_encoder_outputs2: Optional[torch.Tensor] = None
         self.text_encoder_pool2: Optional[torch.Tensor] = None
         self.alpha_mask: Optional[torch.Tensor] = None  # alpha mask can be flipped in runtime
-
-
-def apply_artist_balance_repeats(image_infos: Sequence[ImageInfo], subset) -> Dict[str, object]:
-    """Increase per-image repeats to balance ``@ artist`` frequencies within one subset."""
-    setting = getattr(subset, "artist_balance_repeats", False)
-    if not setting:
-        return {"enabled": False, "added_repeats": 0, "artist_count": 0}
-
-    max_multiplier = None if setting is True else int(setting)
-    if max_multiplier is not None and max_multiplier < 1:
-        raise ValueError("artist_balance_repeats must be false, true, or a positive integer")
-
-    images_by_artist: Dict[str, List[ImageInfo]] = {}
-    for info in image_infos:
-        artists = extract_balance_artist_tags(info.caption, getattr(subset, "caption_separator", ","))
-        for artist in artists:
-            images_by_artist.setdefault(artist, []).append(info)
-
-    if not images_by_artist:
-        logger.warning(
-            "artist_balance_repeats is enabled for subset %r, but no '@ artist' caption tags were found.",
-            getattr(subset, "image_dir", None) or getattr(subset, "metadata_file", None),
-        )
-        return {"enabled": True, "added_repeats": 0, "artist_count": 0}
-
-    target_count = max(len(infos) for infos in images_by_artist.values())
-    multipliers = {info.image_key: 1 for info in image_infos}
-
-    # Divide each artist's target evenly over its images. The stable hash keeps
-    # any remainder assignment deterministic across launches.
-    for artist, artist_infos in sorted(images_by_artist.items()):
-        artist_infos = sorted(
-            artist_infos,
-            key=lambda info: hashlib.sha256(f"{artist}\0{info.image_key}".encode("utf-8")).digest(),
-        )
-        artist_target = target_count
-        if max_multiplier is not None:
-            artist_target = min(artist_target, len(artist_infos) * max_multiplier)
-        quotient, remainder = divmod(artist_target, len(artist_infos))
-        for index, info in enumerate(artist_infos):
-            multiplier = quotient + (1 if index < remainder else 0)
-            multipliers[info.image_key] = max(multipliers[info.image_key], multiplier)
-
-    added_repeats = 0
-    base_repeats = int(getattr(subset, "num_repeats", 1))
-    for info in image_infos:
-        old_repeats = info.num_repeats
-        info.num_repeats = base_repeats * multipliers[info.image_key]
-        added_repeats += info.num_repeats - old_repeats
-
-    effective_counts = {
-        artist: sum(info.num_repeats for info in infos) for artist, infos in images_by_artist.items()
-    }
-    source_counts = {artist: len(infos) for artist, infos in images_by_artist.items()}
-    summary = {
-        "enabled": True,
-        "artist_count": len(images_by_artist),
-        "source_min": min(source_counts.values()),
-        "source_max": max(source_counts.values()),
-        "effective_min": min(effective_counts.values()),
-        "effective_max": max(effective_counts.values()),
-        "added_repeats": added_repeats,
-        "max_multiplier": max_multiplier,
-    }
-    logger.info(
-        "artist repeat balancing for subset %r: artists=%d, source_count=%d..%d, "
-        "effective_count=%d..%d, added_samples=%d, multiplier_cap=%s",
-        getattr(subset, "image_dir", None) or getattr(subset, "metadata_file", None),
-        summary["artist_count"],
-        summary["source_min"],
-        summary["source_max"],
-        summary["effective_min"],
-        summary["effective_max"],
-        summary["added_repeats"],
-        summary["max_multiplier"] if summary["max_multiplier"] is not None else "none",
-    )
-    subset.artist_balance_summary = summary
-    return summary
 
 
 class BucketManager:
@@ -688,40 +391,11 @@ class AugHelper:
 
 
 class BaseSubset:
-    def __init__(
-        self,
-        image_dir: Optional[str],
-        alpha_mask: Optional[bool],
-        num_repeats: int,
-        artist_balance_repeats: Union[bool, int],
-        shuffle_caption: bool,
-        caption_separator: str,
-        keep_tokens: int,
-        keep_tokens_separator: str,
-        secondary_separator: Optional[str],
-        enable_wildcard: bool,
-        color_aug: bool,
-        flip_aug: bool,
-        face_crop_aug_range: Optional[Tuple[float, float]],
-        random_crop: bool,
-        caption_dropout_rate: float,
-        caption_dropout_every_n_epochs: int,
-        caption_tag_dropout_rate: float,
-        artist_tag_dropout_rate: float,
-        caption_prefix: Optional[str],
-        caption_suffix: Optional[str],
-        token_warmup_min: int,
-        token_warmup_step: Union[float, int],
-    ) -> None:
+
+    def __init__(self, image_dir: Optional[str], alpha_mask: Optional[bool], num_repeats: int, shuffle_caption: bool, caption_separator: str, keep_tokens: int, keep_tokens_separator: str, secondary_separator: Optional[str], enable_wildcard: bool, color_aug: bool, flip_aug: bool, face_crop_aug_range: Optional[Tuple[float, float]], random_crop: bool, caption_dropout_rate: float, caption_dropout_every_n_epochs: int, caption_tag_dropout_rate: float, caption_prefix: Optional[str], caption_suffix: Optional[str], token_warmup_min: int, token_warmup_step: Union[float, int], **caption_options) -> None:
         self.image_dir = image_dir
         self.alpha_mask = alpha_mask if alpha_mask is not None else False
         self.num_repeats = num_repeats
-        if not isinstance(artist_balance_repeats, (bool, int)) or (
-            not isinstance(artist_balance_repeats, bool) and artist_balance_repeats < 0
-        ):
-            raise ValueError("artist_balance_repeats must be false, true, or a non-negative integer")
-        self.artist_balance_repeats = artist_balance_repeats
-        self.artist_balance_summary = None
         self.shuffle_caption = shuffle_caption
         self.caption_separator = caption_separator
         self.keep_tokens = keep_tokens
@@ -735,81 +409,62 @@ class BaseSubset:
         self.caption_dropout_rate = caption_dropout_rate
         self.caption_dropout_every_n_epochs = caption_dropout_every_n_epochs
         self.caption_tag_dropout_rate = caption_tag_dropout_rate
-        if not 0.0 <= artist_tag_dropout_rate <= 1.0:
-            raise ValueError("artist_tag_dropout_rate must be between 0.0 and 1.0")
-        self.artist_tag_dropout_rate = artist_tag_dropout_rate
         self.caption_prefix = caption_prefix
         self.caption_suffix = caption_suffix
-
-        self.token_warmup_min = token_warmup_min  # step=0におけるタグの数
-        self.token_warmup_step = token_warmup_step  # N（N<1ならN*max_train_steps）ステップ目でタグの数が最大になる
-
+        self.token_warmup_min = token_warmup_min
+        self.token_warmup_step = token_warmup_step
         self.img_count = 0
+        self.caption_format = caption_options.pop('caption_format', 'auto')
+        self.artist_balance_repeats = caption_options.pop('artist_balance_repeats', False)
+        self.move_tags_to_front_for_long_captions = caption_options.pop('move_tags_to_front_for_long_captions', False)
+        self.preserve_anatomy_labels_on_dropout = caption_options.pop('preserve_anatomy_labels_on_dropout', False)
+        self.anatomy_specific_tags = caption_options.pop('anatomy_specific_tags', None)
+        self.use_merged_captions = caption_options.pop('use_merged_captions', False)
+        self.merged_caption_suffix = caption_options.pop('merged_caption_suffix', MERGED_CAPTION_SUFFIX)
+        self.merged_caption_mode_weights = caption_options.pop('merged_caption_mode_weights', MERGED_CAPTION_DEFAULT_MODE_WEIGHTS)
+        self.merged_caption_section_dropout = caption_options.pop('merged_caption_section_dropout', MERGED_CAPTION_DEFAULT_SECTION_DROPOUT)
+        self.enable_nlp_caption_filter = caption_options.pop('enable_nlp_caption_filter', False)
+        self.nlp_caption_filter_terms = caption_options.pop('nlp_caption_filter_terms', '')
+        self.merged_caption_extra_tags = caption_options.pop('merged_caption_extra_tags', '')
+        self.merged_caption_field_preset = caption_options.pop('merged_caption_field_preset', '')
+        self.merged_caption_field_exclude = caption_options.pop('merged_caption_field_exclude', '')
+        self.merged_caption_field_weights = caption_options.pop('merged_caption_field_weights', '')
+        self.merged_caption_sparse_tag_min = caption_options.pop('merged_caption_sparse_tag_min', 8)
+        self.merged_caption_sparse_tag_max = caption_options.pop('merged_caption_sparse_tag_max', 24)
+        self.merged_caption_sparse_protected_tags = caption_options.pop('merged_caption_sparse_protected_tags', '')
+        self.merged_caption_brief_max_words = caption_options.pop('merged_caption_brief_max_words', 40)
+        self.merged_caption_brief_max_sentences = caption_options.pop('merged_caption_brief_max_sentences', 2)
+        self.merged_caption_nlp_shuffle = caption_options.pop('merged_caption_nlp_shuffle', 'legacy')
+        self.merged_caption_nlp_dropout_unit = caption_options.pop('merged_caption_nlp_dropout_unit', 'legacy')
+        self.merged_caption_nlp_header_dropout = caption_options.pop('merged_caption_nlp_header_dropout', 0.0)
+        self.merged_caption_target_proportions = caption_options.pop('merged_caption_target_proportions', '')
+        self.merged_caption_target_cache_dir = caption_options.pop('merged_caption_target_cache_dir', '')
+        self.merged_caption_target_tolerance = caption_options.pop('merged_caption_target_tolerance', 0.005)
+        self.artist_tag_dropout_rate = caption_options.pop('artist_tag_dropout_rate', None)
+        self.artist_tag_format = caption_options.pop('artist_tag_format', '@ {artist}')
+        caption_processing.artist_tag_regex(self.artist_tag_format)
+        self.enable_artist_conditioning_library = caption_options.pop('enable_artist_conditioning_library', False)
+        self.remove_filter = normalize_remove_filter(caption_options.pop('remove_filter', None))
+        self._merged_caption_options = get_merged_caption_options(self)
+        get_nlp_caption_filter_pattern(self)
+        if caption_options:
+            raise TypeError(f'Unknown caption settings: {sorted(caption_options)}')
+        if self.caption_format not in ('auto', 'tags', 'nlp'):
+            raise ValueError('caption_format must be auto, tags, or nlp')
+        if self.enable_nlp_caption_filter and (not self.nlp_caption_filter_terms.strip()):
+            raise ValueError('enable_nlp_caption_filter requires nlp_caption_filter_terms')
 
 
 class DreamBoothSubset(BaseSubset):
-    def __init__(
-        self,
-        image_dir: str,
-        is_reg: bool,
-        class_tokens: Optional[str],
-        caption_extension: str,
-        cache_info: bool,
-        latents_only: bool,
-        alpha_mask: bool,
-        num_repeats,
-        artist_balance_repeats,
-        shuffle_caption,
-        caption_separator: str,
-        keep_tokens,
-        keep_tokens_separator,
-        secondary_separator,
-        enable_wildcard,
-        color_aug,
-        flip_aug,
-        face_crop_aug_range,
-        random_crop,
-        caption_dropout_rate,
-        caption_dropout_every_n_epochs,
-        caption_tag_dropout_rate,
-        artist_tag_dropout_rate,
-        caption_prefix,
-        caption_suffix,
-        token_warmup_min,
-        token_warmup_step,
-    ) -> None:
-        assert image_dir is not None, "image_dir must be specified / image_dirは指定が必須です"
 
-        super().__init__(
-            image_dir,
-            alpha_mask,
-            num_repeats,
-            artist_balance_repeats,
-            shuffle_caption,
-            caption_separator,
-            keep_tokens,
-            keep_tokens_separator,
-            secondary_separator,
-            enable_wildcard,
-            color_aug,
-            flip_aug,
-            face_crop_aug_range,
-            random_crop,
-            caption_dropout_rate,
-            caption_dropout_every_n_epochs,
-            caption_tag_dropout_rate,
-            artist_tag_dropout_rate,
-            caption_prefix,
-            caption_suffix,
-            token_warmup_min,
-            token_warmup_step,
-        )
-
+    def __init__(self, image_dir: str, is_reg: bool, class_tokens: Optional[str], caption_extension: str, cache_info: bool, latents_only: bool, alpha_mask: bool, num_repeats, shuffle_caption, caption_separator: str, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options) -> None:
+        assert image_dir is not None, 'image_dir must be specified / image_dirは指定が必須です'
+        super().__init__(image_dir, alpha_mask, num_repeats, shuffle_caption, caption_separator, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options)
         self.is_reg = is_reg
         self.class_tokens = class_tokens
         self.caption_extension = caption_extension
-        if self.caption_extension and not self.caption_extension.startswith("."):
-            self.caption_extension = "." + self.caption_extension
+        if self.caption_extension and (not self.caption_extension.startswith('.')):
+            self.caption_extension = '.' + self.caption_extension
         self.cache_info = cache_info
         self.latents_only = latents_only
 
@@ -820,59 +475,10 @@ class DreamBoothSubset(BaseSubset):
 
 
 class FineTuningSubset(BaseSubset):
-    def __init__(
-        self,
-        image_dir,
-        metadata_file: str,
-        alpha_mask: bool,
-        num_repeats,
-        artist_balance_repeats,
-        shuffle_caption,
-        caption_separator,
-        keep_tokens,
-        keep_tokens_separator,
-        secondary_separator,
-        enable_wildcard,
-        color_aug,
-        flip_aug,
-        face_crop_aug_range,
-        random_crop,
-        caption_dropout_rate,
-        caption_dropout_every_n_epochs,
-        caption_tag_dropout_rate,
-        artist_tag_dropout_rate,
-        caption_prefix,
-        caption_suffix,
-        token_warmup_min,
-        token_warmup_step,
-    ) -> None:
-        assert metadata_file is not None, "metadata_file must be specified / metadata_fileは指定が必須です"
 
-        super().__init__(
-            image_dir,
-            alpha_mask,
-            num_repeats,
-            artist_balance_repeats,
-            shuffle_caption,
-            caption_separator,
-            keep_tokens,
-            keep_tokens_separator,
-            secondary_separator,
-            enable_wildcard,
-            color_aug,
-            flip_aug,
-            face_crop_aug_range,
-            random_crop,
-            caption_dropout_rate,
-            caption_dropout_every_n_epochs,
-            caption_tag_dropout_rate,
-            artist_tag_dropout_rate,
-            caption_prefix,
-            caption_suffix,
-            token_warmup_min,
-            token_warmup_step,
-        )
-
+    def __init__(self, image_dir, metadata_file: str, alpha_mask: bool, num_repeats, shuffle_caption, caption_separator, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options) -> None:
+        assert metadata_file is not None, 'metadata_file must be specified / metadata_fileは指定が必須です'
+        super().__init__(image_dir, alpha_mask, num_repeats, shuffle_caption, caption_separator, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options)
         self.metadata_file = metadata_file
 
     def __eq__(self, other) -> bool:
@@ -882,64 +488,14 @@ class FineTuningSubset(BaseSubset):
 
 
 class ControlNetSubset(BaseSubset):
-    def __init__(
-        self,
-        image_dir: str,
-        conditioning_data_dir: str,
-        caption_extension: str,
-        cache_info: bool,
-        num_repeats,
-        artist_balance_repeats,
-        shuffle_caption,
-        caption_separator,
-        keep_tokens,
-        keep_tokens_separator,
-        secondary_separator,
-        enable_wildcard,
-        color_aug,
-        flip_aug,
-        face_crop_aug_range,
-        random_crop,
-        caption_dropout_rate,
-        caption_dropout_every_n_epochs,
-        caption_tag_dropout_rate,
-        artist_tag_dropout_rate,
-        caption_prefix,
-        caption_suffix,
-        token_warmup_min,
-        token_warmup_step,
-    ) -> None:
-        assert image_dir is not None, "image_dir must be specified / image_dirは指定が必須です"
 
-        super().__init__(
-            image_dir,
-            False,  # alpha_mask
-            num_repeats,
-            artist_balance_repeats,
-            shuffle_caption,
-            caption_separator,
-            keep_tokens,
-            keep_tokens_separator,
-            secondary_separator,
-            enable_wildcard,
-            color_aug,
-            flip_aug,
-            face_crop_aug_range,
-            random_crop,
-            caption_dropout_rate,
-            caption_dropout_every_n_epochs,
-            caption_tag_dropout_rate,
-            artist_tag_dropout_rate,
-            caption_prefix,
-            caption_suffix,
-            token_warmup_min,
-            token_warmup_step,
-        )
-
+    def __init__(self, image_dir: str, conditioning_data_dir: str, caption_extension: str, cache_info: bool, num_repeats, shuffle_caption, caption_separator, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options) -> None:
+        assert image_dir is not None, 'image_dir must be specified / image_dirは指定が必須です'
+        super().__init__(image_dir, False, num_repeats, shuffle_caption, caption_separator, keep_tokens, keep_tokens_separator, secondary_separator, enable_wildcard, color_aug, flip_aug, face_crop_aug_range, random_crop, caption_dropout_rate, caption_dropout_every_n_epochs, caption_tag_dropout_rate, caption_prefix, caption_suffix, token_warmup_min, token_warmup_step, **caption_options)
         self.conditioning_data_dir = conditioning_data_dir
         self.caption_extension = caption_extension
-        if self.caption_extension and not self.caption_extension.startswith("."):
-            self.caption_extension = "." + self.caption_extension
+        if self.caption_extension and (not self.caption_extension.startswith('.')):
+            self.caption_extension = '.' + self.caption_extension
         self.cache_info = cache_info
 
     def __eq__(self, other) -> bool:
@@ -949,63 +505,41 @@ class ControlNetSubset(BaseSubset):
 
 
 class BaseDataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        tokenizer: Union[CLIPTokenizer, List[CLIPTokenizer]],
-        max_token_length: int,
-        resolution: Optional[Tuple[int, int]],
-        network_multiplier: float,
-        debug_dataset: bool,
-    ) -> None:
+    def __init__(self, tokenizer: Union[CLIPTokenizer, List[CLIPTokenizer]], max_token_length: int, resolution: Optional[Tuple[int, int]], network_multiplier: float, debug_dataset: bool, natural_language_caption_loss_weight: float=1.0) -> None:
+        self.natural_language_caption_loss_weight = natural_language_caption_loss_weight
         super().__init__()
-
         self.tokenizers = tokenizer if isinstance(tokenizer, list) else [tokenizer]
-
         self.max_token_length = max_token_length
         self.use_zero_cond_dropout = False
-        logger.info("--use_zero_cond_dropout is not implemented for caching text encoder outputs")
-        # width/height is used when enable_bucket==False
-        self.width, self.height = (None, None) if resolution is None else resolution
+        logger.info('--use_zero_cond_dropout is not implemented for caching text encoder outputs')
+        (self.width, self.height) = (None, None) if resolution is None else resolution
         self.network_multiplier = network_multiplier
         self.debug_dataset = debug_dataset
         self.log_caption_tag_dropout = False
         self.log_caption_dropout = False
-
         self.subsets: List[Union[DreamBoothSubset, FineTuningSubset]] = []
-
         self.token_padding_disabled = False
         self.tag_frequency = {}
         self.XTI_layers = None
         self.token_strings = None
-
         self.enable_bucket = False
-        self.bucket_manager: BucketManager = None  # not initialized
+        self.bucket_manager: BucketManager = None
         self.min_bucket_reso = None
         self.max_bucket_reso = None
         self.bucket_reso_steps = None
         self.bucket_no_upscale = None
-        self.bucket_info = None  # for metadata
-
+        self.bucket_info = None
         self.tokenizer_max_length = self.tokenizers[0].model_max_length if max_token_length is None else max_token_length + 2
-
-        self.current_epoch: int = 0  # インスタンスがepochごとに新しく作られるようなので外側から渡さないとダメ
-
+        self.current_epoch: int = 0
         self.current_step: int = 0
         self.max_train_steps: int = 0
         self.seed: int = 0
-
-        # augmentation
         self.aug_helper = AugHelper()
-
         self.image_transforms = IMAGE_TRANSFORMS
-
         self.image_data: Dict[str, ImageInfo] = {}
         self.image_to_subset: Dict[str, Union[DreamBoothSubset, FineTuningSubset]] = {}
-
         self.replacements = {}
-
-        # caching
-        self.caching_mode = None  # None, 'latents', 'text'
+        self.caching_mode = None
 
     def adjust_min_max_bucket_reso_by_steps(
         self, resolution: Tuple[int, int], min_bucket_reso: int, max_bucket_reso: int, bucket_reso_steps: int
@@ -1081,209 +615,12 @@ class BaseDataset(torch.utils.data.Dataset):
     def add_replacement(self, str_from, str_to):
         self.replacements[str_from] = str_to
 
-    def process_caption(self, subset: BaseSubset, caption, absolute_path: str = ""):
-        # caption に prefix/suffix を付ける
-        if subset.caption_prefix:
-            caption = subset.caption_prefix + " " + caption
-        if subset.caption_suffix:
-            caption = caption + " " + subset.caption_suffix
-
-        # dropoutの決定：tag dropがこのメソッド内にあるのでここで行うのが良い
-        caption_before_dropout = caption
-
-        is_drop_out = subset.caption_dropout_rate > 0 and random.random() < subset.caption_dropout_rate
-        is_drop_out = (
-            is_drop_out
-            or subset.caption_dropout_every_n_epochs > 0
-            and self.current_epoch % subset.caption_dropout_every_n_epochs == 0
-        )
-
-        if is_drop_out:
-            if self.log_caption_dropout:
-                logger.info(
-                    f"Caption dropout applied. Original caption: \"{caption_before_dropout}\" -> \"\""
-                )
-            caption = ""
-        else:
-            matched_format = natural_language_caption_format(absolute_path)
-            description = ""
-            if matched_format is not None:
-                description, caption = process_natural_language_caption(subset, caption, matched_format)
-
-            # process wildcards
-            if matched_format is None and subset.enable_wildcard:
-                # if caption is multiline, random choice one line
-                if "\n" in caption:
-                    caption = random.choice(caption.split("\n"))
-
-                # wildcard is like '{aaa|bbb|ccc...}'
-                # escape the curly braces like {{ or }}
-                replacer1 = "⦅"
-                replacer2 = "⦆"
-                while replacer1 in caption or replacer2 in caption:
-                    replacer1 += "⦅"
-                    replacer2 += "⦆"
-
-                caption = caption.replace("{{", replacer1).replace("}}", replacer2)
-
-                # replace the wildcard
-                def replace_wildcard(match):
-                    return random.choice(match.group(1).split("|"))
-
-                caption = re.sub(r"\{([^}]+)\}", replace_wildcard, caption)
-
-                # unescape the curly braces
-                caption = caption.replace(replacer1, "{").replace(replacer2, "}")
-            elif matched_format is None:
-                # if caption is multiline, use the first line
-                caption = caption.split("\n")[0]
-
-            artist_tag_dropout_rate = getattr(subset, "artist_tag_dropout_rate", 0.0)
-            if (
-                subset.shuffle_caption
-                or subset.token_warmup_step > 0
-                or subset.caption_tag_dropout_rate > 0
-                or artist_tag_dropout_rate > 0
-            ):
-                original_caption = caption
-                fixed_tokens = []
-                flex_tokens = []
-                fixed_suffix_tokens = []
-                if (
-                    hasattr(subset, "keep_tokens_separator")
-                    and subset.keep_tokens_separator
-                    and subset.keep_tokens_separator in caption
-                ):
-                    fixed_part, flex_part = caption.split(subset.keep_tokens_separator, 1)
-                    if subset.keep_tokens_separator in flex_part:
-                        flex_part, fixed_suffix_part = flex_part.split(subset.keep_tokens_separator, 1)
-                        fixed_suffix_tokens = [t.strip() for t in fixed_suffix_part.split(subset.caption_separator) if t.strip()]
-
-                    fixed_tokens = [t.strip() for t in fixed_part.split(subset.caption_separator) if t.strip()]
-                    flex_tokens = [t.strip() for t in flex_part.split(subset.caption_separator) if t.strip()]
-                else:
-                    tokens = [t.strip() for t in caption.strip().split(subset.caption_separator)]
-                    flex_tokens = tokens[:]
-                    if subset.keep_tokens > 0:
-                        fixed_tokens = flex_tokens[: subset.keep_tokens]
-                        flex_tokens = tokens[subset.keep_tokens :]
-
-                if subset.token_warmup_step < 1:  # 初回に上書きする
-                    subset.token_warmup_step = math.floor(subset.token_warmup_step * self.max_train_steps)
-                if subset.token_warmup_step and self.current_step < subset.token_warmup_step:
-                    tokens_len = (
-                        math.floor(
-                            (self.current_step) * ((len(flex_tokens) - subset.token_warmup_min) / (subset.token_warmup_step))
-                        )
-                        + subset.token_warmup_min
-                    )
-                    flex_tokens = flex_tokens[:tokens_len]
-
-                if not hasattr(self, "_protected_tags"):
-                    self._protected_tags = set()
-                    if hasattr(self, "protected_tags_file") and self.protected_tags_file and os.path.exists(self.protected_tags_file):
-                        logger.info(f"Loading protected tags from {self.protected_tags_file}")
-                        with open(self.protected_tags_file, "r", encoding="utf-8") as f:
-                            self._protected_tags = {line.strip().lower() for line in f if line.strip()}
-                        logger.info(f"Loaded {len(self._protected_tags)} protected tags.")
-
-                log_tag_dropout = self.log_caption_tag_dropout and (
-                    subset.caption_tag_dropout_rate > 0 or artist_tag_dropout_rate > 0
-                )
-
-                def dropout_artist_tags(tokens, record_details=False):
-                    if artist_tag_dropout_rate <= 0:
-                        return tokens, []
-                    kept = []
-                    dropped_tokens = []
-                    for token in tokens:
-                        if is_artist_style_tag(token) and random.random() < artist_tag_dropout_rate:
-                            if record_details:
-                                dropped_tokens.append(token)
-                        else:
-                            kept.append(token)
-                    return kept, dropped_tokens
-
-                def dropout_tags(tokens, record_details=False):
-                    if subset.caption_tag_dropout_rate <= 0:
-                        return tokens, [], []
-                    kept = []
-                    protected_tokens = []
-                    dropped_tokens = []
-                    for token in tokens:
-                        normalized_token = token.strip().casefold()
-                        # Once the per-subset artist rate is active, artist tags
-                        # are governed exclusively by that rate. The normal tag
-                        # dropout must not get a second chance to remove them.
-                        artist_rate_controls_token = artist_tag_dropout_rate > 0 and is_artist_style_tag(token)
-                        is_protected = normalized_token in self._protected_tags or artist_rate_controls_token
-                        if is_protected or random.random() >= subset.caption_tag_dropout_rate:
-                            kept.append(token)
-                            if record_details and is_protected:
-                                protected_tokens.append(token)
-                        elif record_details:
-                            dropped_tokens.append(token)
-                    return kept, protected_tokens, dropped_tokens
-
-                if subset.shuffle_caption:
-                    random.shuffle(flex_tokens)
-
-                before_dropout_tokens = fixed_tokens + flex_tokens + fixed_suffix_tokens
-                fixed_tokens, fixed_artist_drops = dropout_artist_tags(fixed_tokens, log_tag_dropout)
-                flex_tokens, flex_artist_drops = dropout_artist_tags(flex_tokens, log_tag_dropout)
-                fixed_suffix_tokens, fixed_suffix_artist_drops = dropout_artist_tags(
-                    fixed_suffix_tokens, log_tag_dropout
-                )
-                artist_dropped_tokens = fixed_artist_drops + flex_artist_drops + fixed_suffix_artist_drops
-
-                if log_tag_dropout:
-                    flex_tokens, protected_tokens, dropped_tokens = dropout_tags(flex_tokens, True)
-                    logger.info("Caption tag dropout details:")
-                    logger.info(f"  Original caption: \"{original_caption}\"")
-                    logger.info(f"  Tokens before dropout: {before_dropout_tokens}")
-                    logger.info(f"  Protected tokens kept: {protected_tokens}")
-                    logger.info(f"  Artist tags dropped: {artist_dropped_tokens}")
-                    logger.info(f"  Other tags dropped: {dropped_tokens}")
-                    logger.info(f"  Tokens after dropout: {fixed_tokens + flex_tokens + fixed_suffix_tokens}")
-                else:
-                    flex_tokens, _, _ = dropout_tags(flex_tokens, False)
-
-                caption = ", ".join(fixed_tokens + flex_tokens + fixed_suffix_tokens)
-
-            if matched_format is not None:
-                if len(description) + len(caption) > 2500:
-                    if caption:
-                        tags = [tag.strip() for tag in caption.split(",")]
-                        if subset.shuffle_caption:
-                            random.shuffle(tags)
-                        caption = ", ".join(tag for tag in tags if tag)
-                    description = re.sub(r"\n{3,}", "\n\n", description).strip()
-                    caption = caption + "\n" + description if caption else description
-                else:
-                    description = re.sub(r"\n{3,}", "\n\n", description).strip()
-                    if matched_format in NATURAL_LANGUAGE_CAPTION_JSON_FORMATS:
-                        caption = description + "\n" + caption if caption else description
-                    else:
-                        caption = description + (" " + caption if caption else "")
-
-            # process secondary separator
-            if subset.secondary_separator:
-                caption = caption.replace(subset.secondary_separator, subset.caption_separator)
-
-            # textual inversion対応
-            for str_from, str_to in self.replacements.items():
-                if str_from == "":
-                    # replace all
-                    if type(str_to) == list:
-                        caption = random.choice(str_to)
-                    else:
-                        caption = str_to
-                else:
-                    caption = caption.replace(str_from, str_to)
-
-        return caption
+    def process_caption(self, subset, caption, absolute_path="", return_artist_conditioning=False):
+        return caption_processing.process_caption(self, subset, caption, absolute_path, return_artist_conditioning)
 
     def get_input_ids(self, caption, tokenizer=None):
+        if getattr(tokenizer, "caption_only", False):
+            return torch.empty(0, dtype=torch.long)
         if tokenizer is None:
             tokenizer = self.tokenizers[0]
 
@@ -1341,6 +678,13 @@ class BaseDataset(torch.utils.data.Dataset):
         bucketingを行わない場合も呼び出し必須（ひとつだけbucketを作る）
         min_size and max_size are ignored when enable_bucket is False
         """
+        for subset in self.subsets:
+            if getattr(subset, "artist_balance_repeats", False) and not getattr(subset, "_artist_balance_applied", False):
+                infos = [info for key, info in self.image_data.items() if self.image_to_subset[key] is subset]
+                apply_artist_balance_repeats(infos, subset)
+                subset._artist_balance_applied = True
+                self.num_train_images = sum(info.num_repeats for info in self.image_data.values() if not info.is_reg)
+                self.num_reg_images = sum(info.num_repeats for info in self.image_data.values() if info.is_reg)
         logger.info("loading image sizes.")
         for info in tqdm(self.image_data.values()):
             if info.image_size is None:
@@ -1435,11 +779,12 @@ class BaseDataset(torch.utils.data.Dataset):
         self._length = len(self.buckets_indices)
 
     def shuffle_buckets(self):
-        # set random seed for this epoch
         random.seed(self.seed + self.current_epoch)
-
         random.shuffle(self.buckets_indices)
         self.bucket_manager.shuffle()
+        if getattr(self, "caption_length_bucketing_enabled", False):
+            for bucket in self.bucket_manager.buckets:
+                bucket[:] = sortish_caption_length_order(bucket, self.caption_length_chunks_by_key, self.batch_size, self.caption_length_bucket_window_batches)
 
     def verify_bucket_reso_steps(self, min_steps: int):
         assert self.bucket_reso_steps is None or self.bucket_reso_steps % min_steps == 0, (
@@ -1469,15 +814,8 @@ class BaseDataset(torch.utils.data.Dataset):
 
         image_infos = list(self.image_data.values())
 
-        # Sort by the complete condition used to flush batches below. Sorting
-        # only by area can interleave equal-area portrait/landscape buckets or
-        # augmentation modes and fragment them into tiny partial batches.
-        image_infos.sort(
-            key=lambda info: latent_cache_batch_sort_key(
-                info,
-                self.image_to_subset[info.image_key],
-            )
-        )
+        # sort by resolution
+        image_infos.sort(key=lambda info: latent_cache_batch_sort_key(info, self.image_to_subset[info.image_key]))
 
         # split by resolution and some conditions
         class Condition:
@@ -1687,6 +1025,7 @@ class BaseDataset(torch.utils.data.Dataset):
             return self.get_item_for_caching(bucket, bucket_batch_size, image_index)
 
         loss_weights = []
+        artist_conditioning_names = []
         captions = []
         input_ids_list = []
         input_ids2_list = []
@@ -1704,9 +1043,11 @@ class BaseDataset(torch.utils.data.Dataset):
         for image_key in bucket[image_index : image_index + bucket_batch_size]:
             image_info = self.image_data[image_key]
             subset = self.image_to_subset[image_key]
-            loss_weights.append(
-                self.prior_loss_weight if image_info.is_reg else 1.0
-            )  # in case of fine tuning, is_reg is always False
+            loss_weight = self.prior_loss_weight if image_info.is_reg else 1.0
+            if (getattr(subset, "caption_format", "auto") == "nlp" or is_natural_language_caption_path(image_info.absolute_path)
+                    or image_info.caption.lstrip().startswith(NLP_MERGED_CAPTION_BEGIN)):
+                loss_weight *= self.natural_language_caption_loss_weight
+            loss_weights.append(loss_weight)  # in case of fine tuning, is_reg is always False
 
             flipped = subset.flip_aug and random.random() < 0.5  # not flipped or flipped with 50% chance
 
@@ -1826,7 +1167,8 @@ class BaseDataset(torch.utils.data.Dataset):
                 text_encoder_pool2_list.append(text_encoder_pool2)
                 captions.append(caption)
             else:
-                caption = self.process_caption(subset, image_info.caption, image_info.absolute_path)
+                caption, artist_names = self.process_caption(subset, image_info.caption, image_info.absolute_path, return_artist_conditioning=True)
+                artist_conditioning_names.append(artist_names)
                 if self.XTI_layers:
                     caption_layer = []
                     for layer in self.XTI_layers:
@@ -1907,6 +1249,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
         example["latents"] = torch.stack(latents_list) if latents_list[0] is not None else None
         example["captions"] = captions
+        example["artist_conditioning_names"] = artist_conditioning_names
 
         example["original_sizes_hw"] = torch.stack([torch.LongTensor(x) for x in original_sizes_hw])
         example["crop_top_lefts"] = torch.stack([torch.LongTensor(x) for x in crop_top_lefts])
@@ -1989,36 +1332,16 @@ class BaseDataset(torch.utils.data.Dataset):
 class DreamBoothDataset(BaseDataset):
     IMAGE_INFO_CACHE_FILE = "metadata_cache.json"
 
-    def __init__(
-        self,
-        subsets: Sequence[DreamBoothSubset],
-        batch_size: int,
-        tokenizer,
-        max_token_length,
-        resolution,
-        network_multiplier: float,
-        enable_bucket: bool,
-        min_bucket_reso: int,
-        max_bucket_reso: int,
-        bucket_reso_steps: int,
-        bucket_no_upscale: bool,
-        prior_loss_weight: float,
-        debug_dataset: bool,
-    ) -> None:
-        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset)
-
-        assert resolution is not None, f"resolution is required / resolution（解像度）指定は必須です"
-
+    def __init__(self, subsets: Sequence[DreamBoothSubset], batch_size: int, tokenizer, max_token_length, resolution, network_multiplier: float, enable_bucket: bool, min_bucket_reso: int, max_bucket_reso: int, bucket_reso_steps: int, bucket_no_upscale: bool, prior_loss_weight: float, debug_dataset: bool, natural_language_caption_loss_weight: float=1.0) -> None:
+        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset, natural_language_caption_loss_weight=natural_language_caption_loss_weight)
+        assert resolution is not None, f'resolution is required / resolution（解像度）指定は必須です'
         self.batch_size = batch_size
-        self.size = min(self.width, self.height)  # 短いほう
+        self.size = min(self.width, self.height)
         self.prior_loss_weight = prior_loss_weight
         self.latents_cache = None
-
         self.enable_bucket = enable_bucket
         if self.enable_bucket:
-            min_bucket_reso, max_bucket_reso = self.adjust_min_max_bucket_reso_by_steps(
-                resolution, min_bucket_reso, max_bucket_reso, bucket_reso_steps
-            )
+            (min_bucket_reso, max_bucket_reso) = self.adjust_min_max_bucket_reso_by_steps(resolution, min_bucket_reso, max_bucket_reso, bucket_reso_steps)
             self.min_bucket_reso = min_bucket_reso
             self.max_bucket_reso = max_bucket_reso
             self.bucket_reso_steps = bucket_reso_steps
@@ -2026,426 +1349,303 @@ class DreamBoothDataset(BaseDataset):
         else:
             self.min_bucket_reso = None
             self.max_bucket_reso = None
-            self.bucket_reso_steps = None  # この情報は使われない
+            self.bucket_reso_steps = None
             self.bucket_no_upscale = False
 
-        def read_caption(img_path, caption_extension, enable_wildcard):
-            # captionの候補ファイル名を作る
+        def read_caption(img_path, caption_extension, enable_wildcard, subset=None):
             base_name = os.path.splitext(img_path)[0]
             base_name_face_det = base_name
-            tokens = base_name.split("_")
+            tokens = base_name.split('_')
             if len(tokens) >= 5:
-                base_name_face_det = "_".join(tokens[:-4])
+                base_name_face_det = '_'.join(tokens[:-4])
             cap_paths = [base_name + caption_extension, base_name_face_det + caption_extension]
-
+            if subset is not None and subset.use_merged_captions:
+                cap_paths.insert(0, base_name + subset.merged_caption_suffix)
             caption = None
             for cap_path in cap_paths:
                 if os.path.isfile(cap_path):
-                    with open(cap_path, "rt", encoding="utf-8") as f:
+                    with open(cap_path, 'rt', encoding='utf-8') as f:
                         try:
                             lines = f.readlines()
                         except UnicodeDecodeError as e:
-                            logger.error(f"illegal char in file (not UTF-8) / ファイルにUTF-8以外の文字があります: {cap_path}")
+                            logger.error(f'illegal char in file (not UTF-8) / ファイルにUTF-8以外の文字があります: {cap_path}')
                             raise e
-                        assert len(lines) > 0, f"caption file is empty / キャプションファイルが空です: {cap_path}"
-                        if enable_wildcard:
-                            caption = "\n".join([line.strip() for line in lines if line.strip() != ""])  # 空行を除く、改行で連結
+                        assert len(lines) > 0, f'caption file is empty / キャプションファイルが空です: {cap_path}'
+                        if subset is not None and subset.caption_format == 'nlp':
+                            caption = ''.join(lines).strip()
                         else:
-                            caption = lines[0].strip()
+                            caption = select_caption_text(lines, img_path, enable_wildcard)
                     break
             return caption
 
-        def load_dreambooth_dir(subset: DreamBoothSubset):
+        def _load_dreambooth_dir(subset: DreamBoothSubset):
+            if latent_tar.archive_paths(subset.image_dir):
+                entries = latent_tar.dataset_entries(subset.image_dir)
+                subset.latents_only = True
+                return ([entry[0] for entry in entries], [entry[1] for entry in entries], [entry[2] for entry in entries])
             if not os.path.isdir(subset.image_dir):
-                logger.warning(f"not directory: {subset.image_dir}")
-                return [], [], []
-
-            # latents_only mode: discover .npz files, read sizes from them, skip image files entirely
+                logger.warning(f'not directory: {subset.image_dir}')
+                return ([], [], [])
             if subset.latents_only:
-                logger.info(f"latents_only mode: discovering .npz files in {subset.image_dir}")
+                logger.info(f'latents_only mode: discovering .npz files in {subset.image_dir}')
                 npz_results = glob_npz_latents(subset.image_dir)
                 if not npz_results:
-                    logger.warning(f"no valid .npz latent files found in {subset.image_dir}")
-                    return [], [], []
-
-                img_paths = [npz_path for npz_path, _ in npz_results]
-                sizes = [size for _, size in npz_results]
-                logger.info(f"found {len(img_paths)} cached latent files in {subset.image_dir}")
-
-                # read captions using the base name (strip .npz, look for .txt/.caption)
+                    logger.warning(f'no valid .npz latent files found in {subset.image_dir}')
+                    return ([], [], [])
+                img_paths = [npz_path for (npz_path, _) in npz_results]
+                sizes = [size for (_, size) in npz_results]
+                logger.info(f'found {len(img_paths)} cached latent files in {subset.image_dir}')
                 captions = []
                 missing_captions = []
                 for npz_path in img_paths:
-                    cap_for_img = read_caption(npz_path, subset.caption_extension, subset.enable_wildcard)
+                    cap_for_img = read_caption(npz_path, subset.caption_extension, subset.enable_wildcard, subset)
                     if cap_for_img is None and subset.class_tokens is None:
-                        captions.append("")
+                        captions.append('')
                         missing_captions.append(npz_path)
                     elif cap_for_img is None:
                         captions.append(subset.class_tokens)
                         missing_captions.append(npz_path)
                     else:
                         captions.append(cap_for_img)
-
                 self.set_tag_frequency(os.path.basename(subset.image_dir), captions)
                 if missing_captions:
-                    logger.warning(
-                        f"No caption file found for {len(missing_captions)} latent entries. "
-                        f"class_tokens will be used if available."
-                    )
-                return img_paths, captions, sizes
-
+                    logger.warning(f'No caption file found for {len(missing_captions)} latent entries. class_tokens will be used if available.')
+                return (img_paths, captions, sizes)
             info_cache_file = os.path.join(subset.image_dir, self.IMAGE_INFO_CACHE_FILE)
             use_cached_info_for_subset = subset.cache_info
             if use_cached_info_for_subset:
-                logger.info(
-                    f"using cached image info for this subset / このサブセットで、キャッシュされた画像情報を使います: {info_cache_file}"
-                )
+                logger.info(f'using cached image info for this subset / このサブセットで、キャッシュされた画像情報を使います: {info_cache_file}')
                 if not os.path.isfile(info_cache_file):
-                    logger.warning(
-                        f"image info file not found. You can ignore this warning if this is the first time to use this subset"
-                        + " / キャッシュファイルが見つかりませんでした。初回実行時はこの警告を無視してください: {metadata_file}"
-                    )
+                    logger.warning(f'image info file not found. You can ignore this warning if this is the first time to use this subset' + ' / キャッシュファイルが見つかりませんでした。初回実行時はこの警告を無視してください: {metadata_file}')
                     use_cached_info_for_subset = False
-
             if use_cached_info_for_subset:
-                # json: {`img_path`:{"caption": "caption...", "resolution": [width, height]}, ...}
-                with open(info_cache_file, "r", encoding="utf-8") as f:
+                with open(info_cache_file, 'r', encoding='utf-8') as f:
                     metas = json.load(f)
                 img_paths = list(metas.keys())
-                sizes = [meta["resolution"] for meta in metas.values()]
-
-                # we may need to check image size and existence of image files, but it takes time, so user should check it before training
+                sizes = [meta['resolution'] for meta in metas.values()]
             else:
-                img_paths = glob_images(subset.image_dir, "*")
+                img_paths = glob_images(subset.image_dir, '*')
                 sizes = [None] * len(img_paths)
-
-            logger.info(f"found directory {subset.image_dir} contains {len(img_paths)} image files")
-
+            logger.info(f'found directory {subset.image_dir} contains {len(img_paths)} image files')
             if use_cached_info_for_subset:
-                captions = [meta["caption"] for meta in metas.values()]
-                missing_captions = [img_path for img_path, caption in zip(img_paths, captions) if caption is None or caption == ""]
+                captions = [meta['caption'] for meta in metas.values()]
+                missing_captions = [img_path for (img_path, caption) in zip(img_paths, captions) if caption is None or caption == '']
             else:
-                # 画像ファイルごとにプロンプトを読み込み、もしあればそちらを使う
                 captions = []
                 missing_captions = []
                 for img_path in img_paths:
-                    cap_for_img = read_caption(img_path, subset.caption_extension, subset.enable_wildcard)
+                    cap_for_img = read_caption(img_path, subset.caption_extension, subset.enable_wildcard, subset)
                     if cap_for_img is None and subset.class_tokens is None:
-                        logger.warning(
-                            f"neither caption file nor class tokens are found. use empty caption for {img_path} / キャプションファイルもclass tokenも見つかりませんでした。空のキャプションを使用します: {img_path}"
-                        )
-                        captions.append("")
+                        logger.warning(f'neither caption file nor class tokens are found. use empty caption for {img_path} / キャプションファイルもclass tokenも見つかりませんでした。空のキャプションを使用します: {img_path}')
+                        captions.append('')
+                        missing_captions.append(img_path)
+                    elif cap_for_img is None:
+                        captions.append(subset.class_tokens)
                         missing_captions.append(img_path)
                     else:
-                        if cap_for_img is None:
-                            captions.append(subset.class_tokens)
-                            missing_captions.append(img_path)
-                        else:
-                            captions.append(cap_for_img)
-
-            self.set_tag_frequency(os.path.basename(subset.image_dir), captions)  # タグ頻度を記録
-
+                        captions.append(cap_for_img)
+            self.set_tag_frequency(os.path.basename(subset.image_dir), captions)
             if missing_captions:
                 number_of_missing_captions = len(missing_captions)
                 number_of_missing_captions_to_show = 5
                 remaining_missing_captions = number_of_missing_captions - number_of_missing_captions_to_show
-
-                logger.warning(
-                    f"No caption file found for {number_of_missing_captions} images. Training will continue without captions for these images. If class token exists, it will be used. / {number_of_missing_captions}枚の画像にキャプションファイルが見つかりませんでした。これらの画像についてはキャプションなしで学習を続行します。class tokenが存在する場合はそれを使います。"
-                )
-                for i, missing_caption in enumerate(missing_captions):
+                logger.warning(f'No caption file found for {number_of_missing_captions} images. Training will continue without captions for these images. If class token exists, it will be used. / {number_of_missing_captions}枚の画像にキャプションファイルが見つかりませんでした。これらの画像についてはキャプションなしで学習を続行します。class tokenが存在する場合はそれを使います。')
+                for (i, missing_caption) in enumerate(missing_captions):
                     if i >= number_of_missing_captions_to_show:
-                        logger.warning(missing_caption + f"... and {remaining_missing_captions} more")
+                        logger.warning(missing_caption + f'... and {remaining_missing_captions} more')
                         break
                     logger.warning(missing_caption)
-
             if not use_cached_info_for_subset and subset.cache_info:
-                logger.info(f"cache image info for / 画像情報をキャッシュします : {info_cache_file}")
-                sizes = [self.get_image_size(img_path) for img_path in tqdm(img_paths, desc="get image size")]
+                logger.info(f'cache image info for / 画像情報をキャッシュします : {info_cache_file}')
+                sizes = [self.get_image_size(img_path) for img_path in tqdm(img_paths, desc='get image size')]
                 matas = {}
-                for img_path, caption, size in zip(img_paths, captions, sizes):
-                    matas[img_path] = {"caption": caption, "resolution": list(size)}
-                with open(info_cache_file, "w", encoding="utf-8") as f:
+                for (img_path, caption, size) in zip(img_paths, captions, sizes):
+                    matas[img_path] = {'caption': caption, 'resolution': list(size)}
+                with open(info_cache_file, 'w', encoding='utf-8') as f:
                     json.dump(matas, f, ensure_ascii=False, indent=2)
-                logger.info(f"cache image info done for / 画像情報を出力しました : {info_cache_file}")
+                logger.info(f'cache image info done for / 画像情報を出力しました : {info_cache_file}')
+            return (img_paths, captions, sizes)
+        def load_dreambooth_dir(subset):
+            paths, captions, sizes = _load_dreambooth_dir(subset)
+            paths, captions, sizes, _ = filter_samples_by_caption(subset, paths, captions, sizes)
+            return paths, captions, sizes
 
-            # if sizes are not set, image size will be read in make_buckets
-            return img_paths, captions, sizes
-
-        logger.info("prepare images.")
+        logger.info('prepare images.')
         num_train_images = 0
         num_reg_images = 0
         reg_infos: List[Tuple[ImageInfo, DreamBoothSubset]] = []
         for subset in subsets:
             if subset.num_repeats < 1:
-                logger.warning(
-                    f"ignore subset with image_dir='{subset.image_dir}': num_repeats is less than 1 / num_repeatsが1を下回っているためサブセットを無視します: {subset.num_repeats}"
-                )
+                logger.warning(f"ignore subset with image_dir='{subset.image_dir}': num_repeats is less than 1 / num_repeatsが1を下回っているためサブセットを無視します: {subset.num_repeats}")
                 continue
-
             if subset in self.subsets:
-                logger.warning(
-                    f"ignore duplicated subset with image_dir='{subset.image_dir}': use the first one / 既にサブセットが登録されているため、重複した後発のサブセットを無視します"
-                )
+                logger.warning(f"ignore duplicated subset with image_dir='{subset.image_dir}': use the first one / 既にサブセットが登録されているため、重複した後発のサブセットを無視します")
                 continue
-
-            img_paths, captions, sizes = load_dreambooth_dir(subset)
+            (img_paths, captions, sizes) = load_dreambooth_dir(subset)
             if len(img_paths) < 1:
-                logger.warning(
-                    f"ignore subset with image_dir='{subset.image_dir}': no images found / 画像が見つからないためサブセットを無視します"
-                )
+                logger.warning(f"ignore subset with image_dir='{subset.image_dir}': no images found / 画像が見つからないためサブセットを無視します")
                 continue
-
-            subset_image_infos = []
-            for img_path, caption, size in zip(img_paths, captions, sizes):
+            if subset.is_reg:
+                num_reg_images += subset.num_repeats * len(img_paths)
+            else:
+                num_train_images += subset.num_repeats * len(img_paths)
+            for (img_path, caption, size) in zip(img_paths, captions, sizes):
                 info = ImageInfo(img_path, subset.num_repeats, caption, subset.is_reg, img_path)
                 if size is not None:
                     info.image_size = size
                 if subset.latents_only:
-                    info.latents_npz = img_path  # path is already the .npz file
-                subset_image_infos.append(info)
-
-            apply_artist_balance_repeats(subset_image_infos, subset)
-            subset_repeat_count = sum(info.num_repeats for info in subset_image_infos)
-            if subset.is_reg:
-                num_reg_images += subset_repeat_count
-                reg_infos.extend((info, subset) for info in subset_image_infos)
-            else:
-                num_train_images += subset_repeat_count
-                for info in subset_image_infos:
+                    info.latents_npz = img_path
+                if subset.is_reg:
+                    reg_infos.append((info, subset))
+                else:
                     self.register_image(info, subset)
-
             subset.img_count = len(img_paths)
             self.subsets.append(subset)
-
-        logger.info(f"{num_train_images} train images with repeating.")
+        logger.info(f'{num_train_images} train images with repeating.')
+        for caption_subset in self.subsets:
+            if getattr(caption_subset, 'artist_balance_repeats', False):
+                infos = [info for (key, info) in self.image_data.items() if self.image_to_subset[key] is caption_subset]
+                apply_artist_balance_repeats(infos, caption_subset)
+                caption_subset._artist_balance_applied = True
+        num_train_images = sum((info.num_repeats for info in self.image_data.values() if not info.is_reg))
         self.num_train_images = num_train_images
-
-        logger.info(f"{num_reg_images} reg images.")
+        logger.info(f'{num_reg_images} reg images.')
         if num_train_images < num_reg_images:
-            logger.warning("some of reg images are not used / 正則化画像の数が多いので、一部使用されない正則化画像があります")
-
+            logger.warning('some of reg images are not used / 正則化画像の数が多いので、一部使用されない正則化画像があります')
         if num_reg_images == 0:
-            logger.warning("no regularization images / 正則化画像が見つかりませんでした")
+            logger.warning('no regularization images / 正則化画像が見つかりませんでした')
         else:
-            # num_repeatsを計算する：どうせ大した数ではないのでループで処理する
             n = 0
             first_loop = True
             while n < num_train_images:
-                for info, subset in reg_infos:
+                for (info, subset) in reg_infos:
                     if first_loop:
                         self.register_image(info, subset)
                         n += info.num_repeats
                     else:
-                        info.num_repeats += 1  # rewrite registered info
+                        info.num_repeats += 1
                         n += 1
                     if n >= num_train_images:
                         break
                 first_loop = False
-
         self.num_reg_images = num_reg_images
 
 
 class FineTuningDataset(BaseDataset):
-    def __init__(
-        self,
-        subsets: Sequence[FineTuningSubset],
-        batch_size: int,
-        tokenizer,
-        max_token_length,
-        resolution,
-        network_multiplier: float,
-        enable_bucket: bool,
-        min_bucket_reso: int,
-        max_bucket_reso: int,
-        bucket_reso_steps: int,
-        bucket_no_upscale: bool,
-        debug_dataset: bool,
-    ) -> None:
-        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset)
-
+    def __init__(self, subsets: Sequence[FineTuningSubset], batch_size: int, tokenizer, max_token_length, resolution, network_multiplier: float, enable_bucket: bool, min_bucket_reso: int, max_bucket_reso: int, bucket_reso_steps: int, bucket_no_upscale: bool, debug_dataset: bool, natural_language_caption_loss_weight: float=1.0) -> None:
+        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset, natural_language_caption_loss_weight=natural_language_caption_loss_weight)
         self.batch_size = batch_size
-
         self.num_train_images = 0
         self.num_reg_images = 0
-
         for subset in subsets:
             if subset.num_repeats < 1:
-                logger.warning(
-                    f"ignore subset with metadata_file='{subset.metadata_file}': num_repeats is less than 1 / num_repeatsが1を下回っているためサブセットを無視します: {subset.num_repeats}"
-                )
+                logger.warning(f"ignore subset with metadata_file='{subset.metadata_file}': num_repeats is less than 1 / num_repeatsが1を下回っているためサブセットを無視します: {subset.num_repeats}")
                 continue
-
             if subset in self.subsets:
-                logger.warning(
-                    f"ignore duplicated subset with metadata_file='{subset.metadata_file}': use the first one / 既にサブセットが登録されているため、重複した後発のサブセットを無視します"
-                )
+                logger.warning(f"ignore duplicated subset with metadata_file='{subset.metadata_file}': use the first one / 既にサブセットが登録されているため、重複した後発のサブセットを無視します")
                 continue
-
-            # メタデータを読み込む
             if os.path.exists(subset.metadata_file):
-                logger.info(f"loading existing metadata: {subset.metadata_file}")
-                with open(subset.metadata_file, "rt", encoding="utf-8") as f:
-                    metadata = json.load(f)
+                logger.info(f'loading existing metadata: {subset.metadata_file}')
+                from library.dataset_metadata import load_dataset_metadata
+                metadata = load_dataset_metadata(subset.metadata_file, subset.image_dir)
             else:
-                raise ValueError(f"no metadata / メタデータファイルがありません: {subset.metadata_file}")
-
+                raise ValueError(f'no metadata / メタデータファイルがありません: {subset.metadata_file}')
             if len(metadata) < 1:
-                logger.warning(
-                    f"ignore subset with '{subset.metadata_file}': no image entries found / 画像に関するデータが見つからないためサブセットを無視します"
-                )
+                logger.warning(f"ignore subset with '{subset.metadata_file}': no image entries found / 画像に関するデータが見つからないためサブセットを無視します")
                 continue
-
             tags_list = []
-            subset_image_infos = []
-            for image_key, img_md in metadata.items():
-                # path情報を作る
+            for (image_key, img_md) in metadata.items():
                 abs_path = None
-
-                # まず画像を優先して探す
                 if os.path.exists(image_key):
                     abs_path = image_key
                 else:
-                    # わりといい加減だがいい方法が思いつかん
                     paths = glob_images(subset.image_dir, image_key)
                     if len(paths) > 0:
                         abs_path = paths[0]
-
-                # なければnpzを探す
                 if abs_path is None:
-                    if os.path.exists(os.path.splitext(image_key)[0] + ".npz"):
-                        abs_path = os.path.splitext(image_key)[0] + ".npz"
+                    if os.path.exists(os.path.splitext(image_key)[0] + '.npz'):
+                        abs_path = os.path.splitext(image_key)[0] + '.npz'
                     else:
-                        npz_path = os.path.join(subset.image_dir, image_key + ".npz")
+                        npz_path = os.path.join(subset.image_dir, image_key + '.npz')
                         if os.path.exists(npz_path):
                             abs_path = npz_path
-
-                assert abs_path is not None, f"no image / 画像がありません: {image_key}"
-
-                caption = img_md.get("caption")
-                tags = img_md.get("tags")
+                assert abs_path is not None, f'no image / 画像がありません: {image_key}'
+                caption = img_md.get('caption')
+                tags = img_md.get('tags')
                 if caption is None:
-                    caption = tags  # could be multiline
+                    caption = tags
                     tags = None
-
                 if subset.enable_wildcard:
-                    # tags must be single line
                     if tags is not None:
-                        tags = tags.replace("\n", subset.caption_separator)
-
-                    # add tags to each line of caption
+                        tags = tags.replace('\n', subset.caption_separator)
                     if caption is not None and tags is not None:
-                        caption = "\n".join(
-                            [f"{line}{subset.caption_separator}{tags}" for line in caption.split("\n") if line.strip() != ""]
-                        )
-                else:
-                    # use as is
-                    if tags is not None and len(tags) > 0:
-                        caption = caption + subset.caption_separator + tags
-                        tags_list.append(tags)
-
+                        caption = '\n'.join([f'{line}{subset.caption_separator}{tags}' for line in caption.split('\n') if line.strip() != ''])
+                elif tags is not None and len(tags) > 0:
+                    caption = caption + subset.caption_separator + tags
+                    tags_list.append(tags)
                 if caption is None:
-                    caption = ""
-
+                    caption = ''
                 image_info = ImageInfo(image_key, subset.num_repeats, caption, False, abs_path)
-                image_info.image_size = img_md.get("train_resolution")
-
-                if not subset.color_aug and not subset.random_crop:
-                    # if npz exists, use them
-                    image_info.latents_npz, image_info.latents_npz_flipped = self.image_key_to_npz_file(subset, image_key)
-
-                subset_image_infos.append(image_info)
-
-            apply_artist_balance_repeats(subset_image_infos, subset)
-            for image_info in subset_image_infos:
+                image_info.image_size = img_md.get('train_resolution')
+                if not subset.color_aug and (not subset.random_crop):
+                    (image_info.latents_npz, image_info.latents_npz_flipped) = self.image_key_to_npz_file(subset, image_key)
                 self.register_image(image_info, subset)
-            self.num_train_images += sum(image_info.num_repeats for image_info in subset_image_infos)
-
-            # TODO do not record tag freq when no tag
+            self.num_train_images += len(metadata) * subset.num_repeats
             self.set_tag_frequency(os.path.basename(subset.metadata_file), tags_list)
             subset.img_count = len(metadata)
             self.subsets.append(subset)
-
-        # check existence of all npz files
         use_npz_latents = all([not (subset.color_aug or subset.random_crop) for subset in self.subsets])
         if use_npz_latents:
             flip_aug_in_subset = False
             npz_any = False
             npz_all = True
-
             for image_info in self.image_data.values():
                 subset = self.image_to_subset[image_info.image_key]
-
                 has_npz = image_info.latents_npz is not None
                 npz_any = npz_any or has_npz
-
                 if subset.flip_aug:
                     has_npz = has_npz and image_info.latents_npz_flipped is not None
                     flip_aug_in_subset = True
                 npz_all = npz_all and has_npz
-
-                if npz_any and not npz_all:
+                if npz_any and (not npz_all):
                     break
-
             if not npz_any:
                 use_npz_latents = False
-                logger.warning(f"npz file does not exist. ignore npz files / npzファイルが見つからないためnpzファイルを無視します")
+                logger.warning(f'npz file does not exist. ignore npz files / npzファイルが見つからないためnpzファイルを無視します')
             elif not npz_all:
                 use_npz_latents = False
-                logger.warning(
-                    f"some of npz file does not exist. ignore npz files / いくつかのnpzファイルが見つからないためnpzファイルを無視します"
-                )
+                logger.warning(f'some of npz file does not exist. ignore npz files / いくつかのnpzファイルが見つからないためnpzファイルを無視します')
                 if flip_aug_in_subset:
-                    logger.warning("maybe no flipped files / 反転されたnpzファイルがないのかもしれません")
-        # else:
-        #   logger.info("npz files are not used with color_aug and/or random_crop / color_augまたはrandom_cropが指定されているためnpzファイルは使用されません")
-
-        # check min/max bucket size
+                    logger.warning('maybe no flipped files / 反転されたnpzファイルがないのかもしれません')
         sizes = set()
         resos = set()
         for image_info in self.image_data.values():
             if image_info.image_size is None:
-                sizes = None  # not calculated
+                sizes = None
                 break
             sizes.add(image_info.image_size[0])
             sizes.add(image_info.image_size[1])
             resos.add(tuple(image_info.image_size))
-
         if sizes is None:
             if use_npz_latents:
                 use_npz_latents = False
-                logger.warning(
-                    f"npz files exist, but no bucket info in metadata. ignore npz files / メタデータにbucket情報がないためnpzファイルを無視します"
-                )
-
-            assert (
-                resolution is not None
-            ), "if metadata doesn't have bucket info, resolution is required / メタデータにbucket情報がない場合はresolutionを指定してください"
-
+                logger.warning(f'npz files exist, but no bucket info in metadata. ignore npz files / メタデータにbucket情報がないためnpzファイルを無視します')
+            assert resolution is not None, "if metadata doesn't have bucket info, resolution is required / メタデータにbucket情報がない場合はresolutionを指定してください"
             self.enable_bucket = enable_bucket
             if self.enable_bucket:
-                min_bucket_reso, max_bucket_reso = self.adjust_min_max_bucket_reso_by_steps(
-                    resolution, min_bucket_reso, max_bucket_reso, bucket_reso_steps
-                )
+                (min_bucket_reso, max_bucket_reso) = self.adjust_min_max_bucket_reso_by_steps(resolution, min_bucket_reso, max_bucket_reso, bucket_reso_steps)
                 self.min_bucket_reso = min_bucket_reso
                 self.max_bucket_reso = max_bucket_reso
                 self.bucket_reso_steps = bucket_reso_steps
                 self.bucket_no_upscale = bucket_no_upscale
         else:
             if not enable_bucket:
-                logger.info("metadata has bucket info, enable bucketing / メタデータにbucket情報があるためbucketを有効にします")
-            logger.info("using bucket info in metadata / メタデータ内のbucket情報を使います")
+                logger.info('metadata has bucket info, enable bucketing / メタデータにbucket情報があるためbucketを有効にします')
+            logger.info('using bucket info in metadata / メタデータ内のbucket情報を使います')
             self.enable_bucket = True
-
-            assert (
-                not bucket_no_upscale
-            ), "if metadata has bucket info, bucket reso is precalculated, so bucket_no_upscale cannot be used / メタデータ内にbucket情報がある場合はbucketの解像度は計算済みのため、bucket_no_upscaleは使えません"
-
-            # bucket情報を初期化しておく、make_bucketsで再作成しない
+            assert not bucket_no_upscale, 'if metadata has bucket info, bucket reso is precalculated, so bucket_no_upscale cannot be used / メタデータ内にbucket情報がある場合はbucketの解像度は計算済みのため、bucket_no_upscaleは使えません'
             self.bucket_manager = BucketManager(False, None, None, None, None)
             self.bucket_manager.set_predefined_resos(resos)
-
-        # npz情報をきれいにしておく
         if not use_npz_latents:
             for image_info in self.image_data.values():
                 image_info.latents_npz = image_info.latents_npz_flipped = None
@@ -2479,120 +1679,53 @@ class FineTuningDataset(BaseDataset):
 
 
 class ControlNetDataset(BaseDataset):
-    def __init__(
-        self,
-        subsets: Sequence[ControlNetSubset],
-        batch_size: int,
-        tokenizer,
-        max_token_length,
-        resolution,
-        network_multiplier: float,
-        enable_bucket: bool,
-        min_bucket_reso: int,
-        max_bucket_reso: int,
-        bucket_reso_steps: int,
-        bucket_no_upscale: bool,
-        debug_dataset: float,
-    ) -> None:
-        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset)
-
+    def __init__(self, subsets: Sequence[ControlNetSubset], batch_size: int, tokenizer, max_token_length, resolution, network_multiplier: float, enable_bucket: bool, min_bucket_reso: int, max_bucket_reso: int, bucket_reso_steps: int, bucket_no_upscale: bool, debug_dataset: float, natural_language_caption_loss_weight: float=1.0) -> None:
+        super().__init__(tokenizer, max_token_length, resolution, network_multiplier, debug_dataset, natural_language_caption_loss_weight=natural_language_caption_loss_weight)
         db_subsets = []
         for subset in subsets:
-            assert (
-                not subset.random_crop
-            ), "random_crop is not supported in ControlNetDataset / random_cropはControlNetDatasetではサポートされていません"
-            db_subset = DreamBoothSubset(
-                subset.image_dir,
-                False,
-                None,
-                subset.caption_extension,
-                subset.cache_info,
-                False,
-                subset.num_repeats,
-                subset.artist_balance_repeats,
-                subset.shuffle_caption,
-                subset.caption_separator,
-                subset.keep_tokens,
-                subset.keep_tokens_separator,
-                subset.secondary_separator,
-                subset.enable_wildcard,
-                subset.color_aug,
-                subset.flip_aug,
-                subset.face_crop_aug_range,
-                subset.random_crop,
-                subset.caption_dropout_rate,
-                subset.caption_dropout_every_n_epochs,
-                subset.caption_tag_dropout_rate,
-                subset.artist_tag_dropout_rate,
-                subset.caption_prefix,
-                subset.caption_suffix,
-                subset.token_warmup_min,
-                subset.token_warmup_step,
-            )
+            assert not subset.random_crop, 'random_crop is not supported in ControlNetDataset / random_cropはControlNetDatasetではサポートされていません'
+            from dataclasses import fields
+            from library.config_util import BaseSubsetParams
+            caption_settings = {field.name: getattr(subset, field.name) for field in fields(BaseSubsetParams)}
+            db_subset = DreamBoothSubset(is_reg=False, class_tokens=None,
+                caption_extension=subset.caption_extension, cache_info=subset.cache_info,
+                latents_only=False, alpha_mask=False, **caption_settings)
             db_subsets.append(db_subset)
-
-        self.dreambooth_dataset_delegate = DreamBoothDataset(
-            db_subsets,
-            batch_size,
-            tokenizer,
-            max_token_length,
-            resolution,
-            network_multiplier,
-            enable_bucket,
-            min_bucket_reso,
-            max_bucket_reso,
-            bucket_reso_steps,
-            bucket_no_upscale,
-            1.0,
-            debug_dataset,
-        )
-
-        # config_util等から参照される値をいれておく（若干微妙なのでなんとかしたい）
+        self.dreambooth_dataset_delegate = DreamBoothDataset(db_subsets, batch_size, tokenizer, max_token_length, resolution, network_multiplier, enable_bucket, min_bucket_reso, max_bucket_reso, bucket_reso_steps, bucket_no_upscale, 1.0, debug_dataset, natural_language_caption_loss_weight=natural_language_caption_loss_weight)
+        self.subsets = list(subsets)
         self.image_data = self.dreambooth_dataset_delegate.image_data
         self.batch_size = batch_size
         self.num_train_images = self.dreambooth_dataset_delegate.num_train_images
         self.num_reg_images = self.dreambooth_dataset_delegate.num_reg_images
-
-        # assert all conditioning data exists
         missing_imgs = []
         cond_imgs_with_pair = set()
-        for image_key, info in self.dreambooth_dataset_delegate.image_data.items():
+        for (image_key, info) in self.dreambooth_dataset_delegate.image_data.items():
             db_subset = self.dreambooth_dataset_delegate.image_to_subset[image_key]
             subset = None
             for s in subsets:
                 if s.image_dir == db_subset.image_dir:
                     subset = s
                     break
-            assert subset is not None, "internal error: subset not found"
-
+            assert subset is not None, 'internal error: subset not found'
             if not os.path.isdir(subset.conditioning_data_dir):
-                logger.warning(f"not directory: {subset.conditioning_data_dir}")
+                logger.warning(f'not directory: {subset.conditioning_data_dir}')
                 continue
-
             img_basename = os.path.splitext(os.path.basename(info.absolute_path))[0]
             ctrl_img_path = glob_images(subset.conditioning_data_dir, img_basename)
             if len(ctrl_img_path) < 1:
                 missing_imgs.append(img_basename)
                 continue
             ctrl_img_path = ctrl_img_path[0]
-            ctrl_img_path = os.path.abspath(ctrl_img_path)  # normalize path
-
+            ctrl_img_path = os.path.abspath(ctrl_img_path)
             info.cond_img_path = ctrl_img_path
-            cond_imgs_with_pair.add(os.path.splitext(ctrl_img_path)[0])  # remove extension because Windows is case insensitive
-
+            cond_imgs_with_pair.add(os.path.splitext(ctrl_img_path)[0])
         extra_imgs = []
         for subset in subsets:
-            conditioning_img_paths = glob_images(subset.conditioning_data_dir, "*")
-            conditioning_img_paths = [os.path.abspath(p) for p in conditioning_img_paths]  # normalize path
+            conditioning_img_paths = glob_images(subset.conditioning_data_dir, '*')
+            conditioning_img_paths = [os.path.abspath(p) for p in conditioning_img_paths]
             extra_imgs.extend([p for p in conditioning_img_paths if os.path.splitext(p)[0] not in cond_imgs_with_pair])
-
-        assert (
-            len(missing_imgs) == 0
-        ), f"missing conditioning data for {len(missing_imgs)} images / 制御用画像が見つかりませんでした: {missing_imgs}"
-        assert (
-            len(extra_imgs) == 0
-        ), f"extra conditioning data for {len(extra_imgs)} images / 余分な制御用画像があります: {extra_imgs}"
-
+        assert len(missing_imgs) == 0, f'missing conditioning data for {len(missing_imgs)} images / 制御用画像が見つかりませんでした: {missing_imgs}'
+        assert len(extra_imgs) == 0, f'extra conditioning data for {len(extra_imgs)} images / 余分な制御用画像があります: {extra_imgs}'
         self.conditioning_image_transforms = IMAGE_TRANSFORMS
 
     def make_buckets(self):
@@ -2735,27 +1868,14 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
             dataset.disable_token_padding()
 
 
-def latent_cache_batch_sort_key(image_info, subset):
-    """Group cache inputs by their complete tensor and augmentation condition."""
-    width, height = image_info.bucket_reso
-    return (
-        width * height,
-        width,
-        height,
-        bool(subset.flip_aug),
-        bool(subset.alpha_mask),
-        bool(subset.random_crop),
-    )
-
-
 def is_disk_cached_latents_is_expected(reso, npz_path: str, flip_aug: bool, alpha_mask: bool):
     expected_latents_size = (reso[1] // 8, reso[0] // 8)  # bucket_resoはWxHなので注意
 
-    if not os.path.exists(npz_path):
+    if not latent_tar.is_member(npz_path) and not os.path.exists(npz_path):
         return False
 
     try:
-        npz = np.load(npz_path)
+        npz = latent_tar.load_npz(npz_path) if latent_tar.is_member(npz_path) else np.load(npz_path)
         if "latents" not in npz or "original_size" not in npz or "crop_ltrb" not in npz:  # old ver?
             return False
         if npz["latents"].shape[1:3] != expected_latents_size:
@@ -2786,7 +1906,7 @@ def is_disk_cached_latents_is_expected(reso, npz_path: str, flip_aug: bool, alph
 def load_latents_from_disk(
     npz_path,
 ) -> Tuple[Optional[np.ndarray], Optional[List[int]], Optional[List[int]], Optional[np.ndarray], Optional[np.ndarray]]:
-    npz = np.load(npz_path)
+    npz = latent_tar.load_npz(npz_path) if latent_tar.is_member(npz_path) else np.load(npz_path)
     if "latents" not in npz:
         raise ValueError(f"error: npz is old format. please re-generate {npz_path}")
 
@@ -3881,11 +3001,8 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         "--max_token_length",
         type=int,
         default=None,
-        choices=[None, 150, 225, 300, 512, 1024, 2048],
-        help=(
-            "max token length of text encoder (75 by default; Jina CLIP v2 commonly uses 512 or 1024) / "
-            "text encoderのトークンの最大長"
-        ),
+
+        help="max token length of text encoder (default for 75, 150 or 225) / text encoderのトークンの最大長（未指定で75、150または225が指定可）",
     )
     parser.add_argument(
         "--mem_eff_attn",
@@ -4040,19 +3157,10 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         default=None,
         help="enable multires noise with this number of iterations (if enabled, around 6-10 is recommended) / Multires noiseを有効にしてこのイテレーション数を設定する（有効にする場合は6-10程度を推奨）",
     )
-    parser.add_argument(
-        "--ip_noise_gamma",
-        type=float,
-        default=None,
-        help="enable input perturbation noise. used for regularization. recommended value: around 0.1 (from arxiv.org/abs/2301.11706) "
-        + "/  input perturbation noiseを有効にする。正則化に使用される。推奨値: 0.1程度 (arxiv.org/abs/2301.11706 より)",
-    )
-    parser.add_argument(
-        "--ip_noise_gamma_random_strength",
-        action="store_true",
-        help="Use random strength between 0~ip_noise_gamma for input perturbation noise."
-        + "/ input perturbation noiseにおいて、0からip_noise_gammaの間でランダムな強度を使用します。",
-    )
+    from library.multires_noise import add_arguments as add_multires_arguments
+    add_multires_arguments(parser)
+    parser.add_argument('--ip_noise_gamma', '--input_perturbation_gamma', type=float, default=None, help='enable input perturbation noise. used for regularization. recommended value: around 0.1 (from arxiv.org/abs/2301.11706) ' + '/  input perturbation noiseを有効にする。正則化に使用される。推奨値: 0.1程度 (arxiv.org/abs/2301.11706 より)')
+    parser.add_argument('--ip_noise_gamma_random_strength', '--input_perturbation_random_strength', action='store_true', help='Use random strength between 0~ip_noise_gamma for input perturbation noise.' + '/ input perturbation noiseにおいて、0からip_noise_gammaの間でランダムな強度を使用します。')
     # parser.add_argument(
     #     "--perlin_noise",
     #     type=int,
@@ -4143,30 +3251,7 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         default=None,
         help="file for prompts to generate sample images / 学習中モデルのサンプル出力用プロンプトのファイル",
     )
-    parser.add_argument(
-        "--sample_sampler",
-        type=str,
-        default="ddim",
-        choices=[
-            "ddim",
-            "pndm",
-            "lms",
-            "euler",
-            "euler_a",
-            "heun",
-            "dpm_2",
-            "dpm_2_a",
-            "dpmsolver",
-            "dpmsolver++",
-            "dpmsingle",
-            "k_lms",
-            "k_euler",
-            "k_euler_a",
-            "k_dpm_2",
-            "k_dpm_2_a",
-        ],
-        help=f"sampler (scheduler) type for sample images / サンプル出力時のサンプラー（スケジューラ）の種類",
-    )
+    parser.add_argument('--sample_sampler', type=str, default='auto', choices=['auto', 'flow_euler', 'flow_heun', 'ddim', 'pndm', 'lms', 'euler', 'euler_a', 'heun', 'dpm_2', 'dpm_2_a', 'dpmsolver', 'dpmsolver++', 'dpmsingle', 'k_lms', 'k_euler', 'k_euler_a', 'k_dpm_2', 'k_dpm_2_a'], help=f'sampler (scheduler) type for sample images / サンプル出力時のサンプラー（スケジューラ）の種類')
 
     parser.add_argument(
         "--config_file",
@@ -4215,6 +3300,9 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         parser.add_argument(
             "--prior_loss_weight", type=float, default=1.0, help="loss weight for regularization images / 正則化画像のlossの重み"
         )
+
+    from library.flow_training import add_flow_training_arguments
+    add_flow_training_arguments(parser)
 
 
 def add_masked_loss_arguments(parser: argparse.ArgumentParser):
@@ -4322,6 +3410,12 @@ def verify_command_line_training_args(args: argparse.Namespace):
 
 
 def verify_training_args(args: argparse.Namespace):
+    from library.multires_noise import validate_options as validate_multires_options
+    validate_multires_options(args)
+    from library.input_perturbation_sigma import validate_options as validate_sigma_options
+    validate_sigma_options(args, require_flow=True)
+    if not getattr(args, "adapter_jina", False) and getattr(args, "max_token_length", None) not in (None, 150, 225):
+        raise ValueError("CLIP mode supports max_token_length 150 or 225; arbitrary lengths require --adapter_jina")
     r"""
     Verify training arguments. Also reflect highvram option to global variable
     学習用引数を検証する。あわせて highvram オプションの指定をグローバル変数に反映する
@@ -4598,6 +3692,9 @@ def add_dataset_arguments(
             help="repeat dataset when training with captions / キャプションでの学習時にデータセットを繰り返す回数",
         )
 
+    from library.caption_processing import add_dataset_caption_arguments
+    add_dataset_caption_arguments(parser)
+
 
 def add_sd_saving_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
@@ -4674,7 +3771,8 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
         for key, value in section_dict.items():
             ignore_nesting_dict[key] = value
 
-    config_args = argparse.Namespace(**ignore_nesting_dict)
+    from library.argparse_config import normalize_config_aliases
+    config_args = argparse.Namespace(**normalize_config_aliases(ignore_nesting_dict, parser))
     args = parser.parse_args(namespace=config_args)
     args.config_file = os.path.splitext(args.config_file)[0]
     logger.info(args.config_file)
@@ -5989,13 +5087,42 @@ def get_timesteps_and_huber_c(
     return timesteps, huber_c
 
 
-def cosine_optimal_transport(X: torch.Tensor, Y: torch.Tensor, backend: str = "auto"):
-    """Compute an optimal assignment under cosine distance."""
+def get_flow_ot_cost_matrix(X: torch.Tensor, Y: torch.Tensor, cost_type: str = "cosine") -> torch.Tensor:
+    """Construct the pairwise minibatch OT cost in flattened latent space."""
 
-    X_norm = X / torch.norm(X, dim=1, keepdim=True)
-    Y_norm = Y / torch.norm(Y, dim=1, keepdim=True)
-    cost = -torch.mm(X_norm, Y_norm.t())
+    if X.ndim != 2 or Y.ndim != 2:
+        raise ValueError("Rectified Flow OT inputs must be flattened rank-2 tensors.")
+    if X.shape[1] != Y.shape[1]:
+        raise ValueError(f"Rectified Flow OT feature dimensions differ: {X.shape[1]} != {Y.shape[1]}.")
+    if X.shape[1] == 0:
+        raise ValueError("Rectified Flow OT inputs must have a non-empty feature dimension.")
+    if cost_type not in FLOW_OT_COSTS:
+        raise ValueError(f"Unknown Rectified Flow OT cost: {cost_type}")
 
+    # The assignment is a non-differentiable, float32 bookkeeping operation.
+    # Using float32 avoids bf16/fp16 distance overflow and backend limitations.
+    X_float = X.detach().to(dtype=torch.float32)
+    Y_float = Y.detach().to(device=X.device, dtype=torch.float32)
+    if cost_type == "squared_euclidean":
+        # Dividing by d does not alter an unregularized Hungarian assignment,
+        # but makes this a per-coordinate squared displacement. Do not
+        # normalize either endpoint: their radii contribute to the straight
+        # FM path length ||Y-X||^2.
+        return torch.cdist(X_float, Y_float, p=2).square() / float(X.shape[1])
+
+    # ``normalize``'s epsilon keeps an all-zero/corrupt latent row from turning
+    # the complete assignment matrix into NaNs.
+    X_norm = torch.nn.functional.normalize(X_float, dim=1, eps=1e-12)
+    Y_norm = torch.nn.functional.normalize(Y_float, dim=1, eps=1e-12)
+    return -torch.mm(X_norm, Y_norm.t())
+
+def solve_optimal_transport_cost(cost: torch.Tensor, backend: str = "auto"):
+    """Solve a precomputed one-to-one minibatch assignment cost matrix."""
+
+    if cost.ndim != 2 or cost.shape[0] != cost.shape[1]:
+        raise ValueError("Optimal transport assignment cost must be a square rank-2 matrix.")
+    if not torch.isfinite(cost).all():
+        raise ValueError("Optimal transport assignment cost must contain only finite values.")
     if backend == "cuda":
         return _cuda_assignment(cost)
     if backend == "scipy":
@@ -6009,6 +5136,15 @@ def cosine_optimal_transport(X: torch.Tensor, Y: torch.Tensor, backend: str = "a
           #  f"Reason: {exc}"
         #)
         return _scipy_assignment(cost)
+
+def optimal_transport_assignment(X, Y, cost_type="cosine", backend="auto"):
+    return solve_optimal_transport_cost(get_flow_ot_cost_matrix(X, Y, cost_type), backend)
+
+
+def cosine_optimal_transport(X, Y, backend="auto"):
+    return optimal_transport_assignment(X, Y, "cosine", backend)
+
+
 
 
 def _cuda_assignment(cost: torch.Tensor):
@@ -6029,41 +5165,14 @@ def _scipy_assignment(cost: torch.Tensor):
     return cost, (row, col)
 
 
-def flow_sigmas_to_timesteps(sigmas: torch.Tensor, num_train_timesteps: int) -> torch.Tensor:
-    """Map an RF sigma to the SDXL U-Net's continuous timestep convention."""
-    timestep_count = int(num_train_timesteps)
-    if timestep_count <= 0:
-        raise ValueError("num_train_timesteps must be positive.")
-    sigma_values = torch.as_tensor(
-        sigmas, device=sigmas.device if isinstance(sigmas, torch.Tensor) else None, dtype=torch.float32
-    )
-    return sigma_values * float(timestep_count)
-
-
-def get_flow_huber_c(args, sigmas: torch.Tensor, device: torch.device) -> Optional[torch.Tensor]:
-    """Compute a Huber threshold from the exact RF sigma without a DDPM lookup."""
-    if args.loss_type == "l2":
-        return None
-    if args.loss_type not in ("huber", "smooth_l1"):
-        raise NotImplementedError(f"Unknown loss type {args.loss_type}")
-
-    sigma_values = torch.as_tensor(sigmas, device=device, dtype=torch.float32)
-    huber_c = float(args.huber_c)
-    if args.huber_schedule == "exponential":
-        return torch.pow(torch.full_like(sigma_values, huber_c), sigma_values)
-    if args.huber_schedule == "snr":
-        return (1.0 - huber_c) * (1.0 - sigma_values).square() + huber_c
-    if args.huber_schedule == "constant":
-        return torch.full_like(sigma_values, huber_c)
-    raise NotImplementedError(f"Unknown Huber loss schedule {args.huber_schedule}!")
-
-
 def get_noise_noisy_latents_and_timesteps(
     args,
     noise_scheduler,
     latents,
     pre_sampled_timesteps=None,
     pixel_counts=None,
+    pre_sampled_sigmas=None,
+    return_sigmas=False,
 ):
     noise = torch.randn_like(latents, device=latents.device)
     if args.noise_offset:
@@ -6072,34 +5181,34 @@ def get_noise_noisy_latents_and_timesteps(
         else:
             noise_offset = args.noise_offset
         noise = custom_train_functions.apply_noise_offset(latents, noise, noise_offset, args.adaptive_noise_scale)
-    if args.multires_noise_iterations:
-        noise = custom_train_functions.pyramid_noise_like(
-            noise, latents.device, args.multires_noise_iterations, args.multires_noise_discount
-        )
+    from library import multires_noise
+    multires_noise.validate_options(args)
+    # Preserve legacy RNG order when no sigma-dependent gate is requested.
+    if not multires_noise.has_sigma_bounds(args):
+        noise = multires_noise.apply_multires_noise(args, noise)
 
     b_size = latents.shape[0]
+    sigmas = None
     flow_model_enabled = getattr(args, "flow_model", False)
 
     if flow_model_enabled:
         timestep_max = noise_scheduler.config.num_train_timesteps
-        distribution = getattr(args, "flow_timestep_distribution", "logit_normal")
-        if distribution == "logit_normal":
-            logits = torch.normal(
-                mean=getattr(args, "flow_logit_mean", 0.0),
-                std=getattr(args, "flow_logit_std", 1.0),
-                size=(b_size,),
-                device=latents.device,
-            )
-            sigmas = torch.sigmoid(logits)
-        elif distribution == "uniform":
-            sigmas = torch.rand((b_size,), device=latents.device)
-        else:
-            raise ValueError(f"Unknown flow_timestep_distribution: {distribution}")
-
+        sigmas = (sample_flow_sigmas(args, b_size, latents.device) if pre_sampled_timesteps is None and pre_sampled_sigmas is None
+                  else torch.as_tensor(pre_sampled_sigmas, device=latents.device, dtype=torch.float32) if pre_sampled_sigmas is not None
+                  else pre_sampled_timesteps.to(device=latents.device, dtype=torch.float32) / float(timestep_max))
+        supplied = pre_sampled_sigmas is not None or pre_sampled_timesteps is not None
+        if pre_sampled_sigmas is not None:
+            sigmas = torch.as_tensor(pre_sampled_sigmas, device=latents.device, dtype=torch.float32).reshape(-1)
+        if sigmas.numel() != b_size or not torch.isfinite(sigmas).all() or ((sigmas < 0) | (sigmas > 1)).any():
+            raise ValueError("Pre-sampled RF sigmas must contain one finite value in [0,1] per sample")
+        if pre_sampled_sigmas is not None and pre_sampled_timesteps is not None:
+            expected = flow_sigmas_to_timesteps(sigmas, timestep_max)
+            if not torch.allclose(expected, torch.as_tensor(pre_sampled_timesteps, device=latents.device).float()):
+                raise ValueError("pre_sampled_timesteps and pre_sampled_sigmas describe different RF levels")
         shift_requested = (
             getattr(args, "flow_uniform_shift", False) or getattr(args, "flow_uniform_static_ratio", None) is not None
         )
-        if sigmas is not None and shift_requested:
+        if not supplied and shift_requested:
             static_ratio = getattr(args, "flow_uniform_static_ratio", None)
             if static_ratio is not None:
                 if static_ratio <= 0:
@@ -6118,48 +5227,50 @@ def get_noise_noisy_latents_and_timesteps(
             t_ref = sigmas
             sigmas = ratios * t_ref / (1 + (ratios - 1) * t_ref)
 
+        if not supplied:
+            sigmas = add_flow_custom_timestep_samples(sigmas, args)
+            sigmas = add_flow_full_noise_samples(sigmas, args, timestep_max)
         if getattr(args, "flow_continuous_timesteps", False):
-            # SDXL's sinusoidal embedding accepts fractional timesteps. Keeping
-            # this continuous makes t / N exactly match the sigma used for x_t.
             timesteps = flow_sigmas_to_timesteps(sigmas, timestep_max)
             huber_c = get_flow_huber_c(args, sigmas, latents.device)
         else:
             timesteps = torch.clamp((sigmas * timestep_max).long(), 0, timestep_max - 1)
-            _, huber_c = get_timesteps_and_huber_c(
-                args,
-                0,
-                noise_scheduler.config.num_train_timesteps,
-                noise_scheduler,
-                b_size,
-                latents.device,
-                timesteps_override=timesteps,
-            )
+            _, huber_c = get_timesteps_and_huber_c(args, 0, timestep_max, noise_scheduler, b_size, latents.device, timesteps_override=timesteps)
     else:
         min_timestep = 0 if args.min_timestep is None else args.min_timestep
         max_timestep = noise_scheduler.config.num_train_timesteps if args.max_timestep is None else args.max_timestep
-        timesteps, huber_c = get_timesteps_and_huber_c(args, min_timestep, max_timestep, noise_scheduler, b_size, latents.device)
+        timesteps, huber_c = get_timesteps_and_huber_c(args, min_timestep, max_timestep, noise_scheduler, b_size, latents.device, timesteps_override=pre_sampled_timesteps)
 
     if flow_model_enabled:
         if getattr(args, "flow_use_ot", False) and b_size > 1:
             with torch.no_grad():
                 lat_flat = latents.view(b_size, -1)
                 noise_flat = noise.view(b_size, -1)
-                _, (_, col_indices) = cosine_optimal_transport(lat_flat, noise_flat)
-                noise = noise[col_indices.squeeze(0)]
+                _, (rows, cols) = optimal_transport_assignment(lat_flat, noise_flat, getattr(args, "flow_ot_cost", "cosine"))
+                order = torch.empty(b_size, device=noise.device, dtype=torch.long)
+                order[rows.reshape(-1)] = cols.reshape(-1)
+                noise = noise[order]
 
+        # Apply a gated pyramid after OT so reassignment cannot move it outside
+        # the final, shifted sigma window. The returned endpoint is the target's.
+        if multires_noise.has_sigma_bounds(args):
+            noise = multires_noise.apply_multires_noise(args, noise, sigmas)
         sigmas_view = sigmas.view(-1, 1, 1, 1)
         noisy_latents = sigmas_view * noise + (1.0 - sigmas_view) * latents
-    else:
-        if args.ip_noise_gamma:
-            if args.ip_noise_gamma_random_strength:
-                strength = torch.rand(1, device=latents.device) * args.ip_noise_gamma
-            else:
-                strength = args.ip_noise_gamma
-            noisy_latents = noise_scheduler.add_noise(latents, noise + strength * torch.randn_like(latents), timesteps)
+        mode = get_flow_input_perturbation_mode(args)
+        if mode in ("accumulated_error", "capped_accumulated_error"):
+            scale = get_flow_accumulated_error_scale(args, sigmas)
+            noisy_latents = apply_input_perturbation(args, noisy_latents, strength_scale=scale.view(-1, 1, 1, 1), distribution_sigmas=sigmas)
         else:
-            noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
+            scale = sigmas if mode == "sigma_decay" else torch.ones_like(sigmas)
+            perturbed = apply_input_perturbation(args, noise, strength_scale=scale.view(-1, 1, 1, 1), distribution_sigmas=sigmas)
+            noisy_latents = noisy_latents + sigmas_view * (perturbed - noise)
+    else:
+        noisy_latents = noise_scheduler.add_noise(latents, apply_input_perturbation(args, noise), timesteps)
 
-    return noise, noisy_latents, timesteps, huber_c
+    result = (noise, noisy_latents, timesteps, huber_c)
+    return result + (sigmas,) if return_sigmas else result
+
 
 
 def conditional_loss(
@@ -6223,6 +5334,8 @@ def get_my_scheduler(
     v_parameterization: bool,
 ):
     sched_init_args = {}
+    if sample_sampler == "auto":
+        sample_sampler = "ddim"
     if sample_sampler == "ddim":
         scheduler_cls = DDIMScheduler
     elif sample_sampler == "ddpm":  # ddpmはおかしくなるのでoptionから外してある
@@ -6645,3 +5758,323 @@ def determine_grad_sync_context(args, accelerator, sync_gradients, training_mode
         return accelerator.accumulate(training_model, edm2_model)
     else:
         return accelerator.accumulate(training_model)
+
+
+def latent_cache_batch_sort_key(image_info, subset):
+    """Group cache inputs by their complete tensor/augmentation condition."""
+    width, height = image_info.bucket_reso
+    return (
+        width * height,
+        width,
+        height,
+        bool(subset.flip_aug),
+        bool(subset.alpha_mask),
+        bool(subset.random_crop),
+    )
+
+def prepare_model_parameter_dtype(args: argparse.Namespace, weight_dtype: torch.dtype) -> torch.dtype:
+    """Resolve parameter storage dtype without changing autocast/input dtype.
+
+    Historically, ``--mixed_precision bf16`` in these trainers also stores the
+    base model in BF16. Keep that behavior unless the explicit SDXL opt-in flag
+    is present. Accelerate still controls BF16 autocast; this helper changes
+    only parameter storage.
+    """
+
+    if not getattr(args, "fp32_parameters_bf16_autocast", False):
+        return weight_dtype
+
+    if getattr(args, "mixed_precision", "no") != "bf16":
+        raise ValueError("--fp32_parameters_bf16_autocast requires --mixed_precision bf16.")
+    if getattr(args, "full_fp16", False) or getattr(args, "full_bf16", False):
+        raise ValueError(
+            "--fp32_parameters_bf16_autocast cannot be combined with --full_fp16 or --full_bf16."
+        )
+    if getattr(args, "fp8_base", False):
+        raise ValueError("--fp32_parameters_bf16_autocast cannot be combined with --fp8_base.")
+
+    return torch.float32
+
+
+def _caption_candidates_for_length_bucketing(image_info, subset) -> List[Tuple[str, float]]:
+    """Return possible captions and their normalized runtime probabilities.
+
+    Merged-caption modes use the same eligibility rules as
+    :func:`choose_merged_caption_modes`. Composite modes such as
+    ``tags+brief_summary`` are rendered and tokenized as one candidate. Runtime
+    shuffling/dropout/wildcards intentionally remain stochastic; this startup
+    estimate must not consume or otherwise alter the training RNG.
+    """
+
+    def add_affixes(text: str) -> str:
+        prefix = getattr(subset, 'caption_prefix', None)
+        suffix = getattr(subset, 'caption_suffix', None)
+        if prefix:
+            text = f'{prefix} {text}' if text else str(prefix)
+        if suffix:
+            text = f'{text} {suffix}' if text else str(suffix)
+        return text
+    caption = str(getattr(image_info, 'caption', '') or '')
+    if not is_merged_caption_text(caption):
+        return [(add_affixes(caption), 1.0)]
+    sections = parse_merged_caption_sections(caption)
+    options = get_merged_caption_options(subset)
+    if options is not None:
+        from library import merged_caption_options as policy
+        is_nlp = caption.lstrip('\ufeff\r\n \t').partition('\n')[0].strip() == NLP_MERGED_CAPTION_BEGIN
+        sections = policy.prepare(sections, options, globals(), get_nlp_caption_filter_pattern(subset)) if is_nlp else policy.with_extra_tags(dict(sections, tags_sparse=sections.get('tags', '')), options)
+    text_options_by_mode = {}
+
+    def text_options_for(name):
+        if name not in text_options_by_mode:
+            text_options_by_mode[name] = merged_caption_mode_text_options(sections, name, options)
+        return text_options_by_mode[name]
+    weighted_modes = []
+    for (mode, weight) in parse_merged_caption_mode_weights(getattr(subset, 'merged_caption_mode_weights', None)):
+        mode_sections = tuple((part.strip() for part in mode.split('+') if part.strip()))
+        if mode_sections and all((text_options_for(name) for name in mode_sections)):
+            weighted_modes.append((mode_sections, float(weight)))
+    if not weighted_modes:
+        fallback = next((name for name in ('tags', 'midjourney_caption', 'brief_summary', 'long_caption', '10_word_summary', MERGED_CAPTION_SCENE_JSON_ONE_FIELD_MODE, *NLP_MERGED_CAPTION_MODES) if text_options_for(name)), None)
+        weighted_modes = [((fallback,), 1.0)] if fallback is not None else [(tuple(), 1.0)]
+    aux_units = merged_aux_units(sections)
+    is_nlp_container = caption.lstrip('\ufeff\r\n \t').partition('\n')[0].strip() == NLP_MERGED_CAPTION_BEGIN
+    nlp_filter_pattern = get_nlp_caption_filter_pattern(subset)
+    caption_weights = {}
+    weighted_options_by_mode = {}
+    for (mode_sections, weight) in weighted_modes:
+        part_combinations = [([], 1.0)]
+        for name in mode_sections:
+            if name not in weighted_options_by_mode:
+                text_options = filter_merged_caption_mode_options(sections, name, text_options_for(name), nlp_filter_pattern, is_nlp_container)
+                if name in NLP_MERGED_CAPTION_SELECT_N_FIELDS_MODES:
+                    weighted_options = nlp_select_n_fields_weighted_options(text_options)
+                elif options is not None and name == 'tags_sparse':
+                    weighted_options = policy.sparse_candidates(sections, options, globals())
+                elif options is not None and name in NLP_MERGED_CAPTION_ONE_FIELD_MODES and any(text_options):
+                    weights = [policy.field_weight(field, options) for field in text_options]
+                    total = sum(weights)
+                    weighted_options = [(field, field_weight / total) for (field, field_weight) in zip(text_options, weights)]
+                else:
+                    weighted_options = [(option, 1.0 / len(text_options)) for option in text_options]
+                preserve_nlp = is_nlp_container and (name in NLP_MERGED_CAPTION_MODES or name in NLP_MERGED_CAPTION_ONE_FIELD_MODES or name in NLP_MERGED_CAPTION_SELECT_N_FIELDS_MODES)
+                weighted_options_by_mode[name] = [(option.strip() if preserve_nlp else remove_merged_aux_from_text(option, aux_units).strip(), probability) for (option, probability) in weighted_options]
+            weighted_options = weighted_options_by_mode[name]
+            part_combinations = [(parts + [option], probability * option_probability) for (parts, probability) in part_combinations for (option, option_probability) in weighted_options]
+        for (parts, probability) in part_combinations:
+            tag_parts = [part for (name, part) in zip(mode_sections, parts) if name in ('tags', 'tags_sparse') or (is_nlp_container and name == 'chars')]
+            rendered = join_units_with_aux_groups([part for part in parts + aux_units if part], aux_units + tag_parts, '\n')
+            if options is not None:
+                rendered = policy.drop_nlp_headers(caption_with_newline_spaces(rendered),
+                    list(zip(parts, mode_sections)) if len(mode_sections) > 1 else [], sections, options,
+                    globals(), selection_seed='length-estimate')
+            rendered = caption_with_newline_spaces(add_affixes(rendered))
+            caption_weights[rendered] = caption_weights.get(rendered, 0.0) + weight * probability
+    total_weight = sum(caption_weights.values())
+    if total_weight <= 0:
+        return [(add_affixes(''), 1.0)]
+    return [(text, weight / total_weight) for (text, weight) in caption_weights.items()]
+
+def _representative_caption_for_length_bucketing(image_info, subset) -> str:
+    """Return the most likely candidate (legacy helper for external callers)."""
+    candidates = _caption_candidates_for_length_bucketing(image_info, subset)
+    return max(candidates, key=lambda candidate: candidate[1])[0]
+
+def sortish_caption_length_order(image_keys: Sequence[str], length_chunks_by_key: Dict[str, int], batch_size: int, window_batches: int) -> List[str]:
+    """Locally sort an already-shuffled resolution bucket by caption length.
+
+    Windows are exact multiples of batch size, so internal partial batches are
+    never introduced. Stable sorting retains randomized order among ties.
+    """
+    if batch_size < 1:
+        raise ValueError('caption-length bucketing requires batch_size >= 1')
+    if window_batches < 1:
+        raise ValueError('caption_length_bucket_window_batches must be at least 1')
+    window_size = batch_size * window_batches
+    ordered = []
+    for start in range(0, len(image_keys), window_size):
+        window = list(image_keys[start:start + window_size])
+        window.sort(key=lambda key: int(length_chunks_by_key.get(key, 1)))
+        ordered.extend(window)
+    return ordered
+
+def configure_caption_length_bucketing(args, dataset_group, tokenizer, max_length: int):
+    """Enable proportional, resolution-preserving sortish Jina batching."""
+    from library.caption_length_cache import open_caption_length_cache
+    from library.caption_length_scan import CaptionLengthTokenizerPool
+    from collections import deque
+    if not bool(getattr(args, 'enable_caption_length_bucketing', False)):
+        return []
+    if not getattr(args, 'use_llm_as_text_encoder', False) or not getattr(args, 'adapter_jina', False):
+        raise ValueError('--enable_caption_length_bucketing currently requires --use_llm_as_text_encoder and --adapter_jina.')
+    if not getattr(args, 'jina_adapter_cross_attn_mask', False):
+        raise ValueError('--enable_caption_length_bucketing requires --jina_adapter_cross_attn_mask so padding remains semantically invisible to U-Net cross-attention.')
+    if tokenizer is None:
+        raise ValueError('Caption-length bucketing requires the Jina tokenizer.')
+    max_length = int(max_length)
+    if max_length < 1:
+        raise ValueError('The Jina maximum token length must be greater than zero.')
+    window_batches = int(getattr(args, 'caption_length_bucket_window_batches', 8))
+    if window_batches < 1:
+        raise ValueError('--caption_length_bucket_window_batches must be at least 1.')
+    scan_workers = int(getattr(args, 'caption_length_scan_workers', 0))
+    if scan_workers < 0:
+        raise ValueError('--caption_length_scan_workers must be nonnegative (0 selects automatically).')
+    tokenizer_batch_size = int(getattr(args, 'caption_length_scan_batch_size', 512))
+    if tokenizer_batch_size < 1:
+        raise ValueError('--caption_length_scan_batch_size must be at least 1.')
+    configured = []
+    seen_datasets = set()
+    for outer_dataset in getattr(dataset_group, 'datasets', (dataset_group,)):
+        dataset = getattr(outer_dataset, 'dreambooth_dataset_delegate', outer_dataset)
+        if id(dataset) in seen_datasets:
+            continue
+        seen_datasets.add(id(dataset))
+        if not all((hasattr(dataset, name) for name in ('image_data', 'image_to_subset', 'bucket_manager'))):
+            raise ValueError('--enable_caption_length_bucketing is only supported by the standard bucket-backed datasets.')
+        if dataset.bucket_manager is None:
+            raise ValueError('Caption-length bucketing was configured before dataset resolution buckets were built.')
+        image_keys = list(dataset.image_data)
+        expected_chunks_by_key = {key: 0.0 for key in image_keys}
+        candidate_counts_by_key = {}
+        length_tokenizer = CaptionLengthTokenizerPool(tokenizer, max_length, scan_workers)
+        tokenization_jobs = deque()
+        pending_texts = []
+        pending_keys = []
+        pending_weights = []
+        remaining_candidates = {}
+        cache_fingerprints = {}
+        in_flight_fingerprints = {}
+        duplicate_keys = {}
+        cache = open_caption_length_cache(args, tokenizer, max_length)
+        started = time.monotonic()
+        last_progress = started
+        samples_processed = 0
+        candidates_tokenized = 0
+        cache_hits = 0
+        logger.info('Estimating Jina caption lengths: %d samples, max_length=%d, batch_size=%d. Merged-caption variants are all evaluated; progress is logged every 5 seconds.', len(image_keys), max_length, dataset.batch_size)
+        logger.info('Caption-length scan: tokenizer_workers=%d, variant_batch_size=%d, bounded_batches=%d, backend=%s. Caption variants/probabilities are unchanged; candidate rendering remains on the main thread.', length_tokenizer.workers, tokenizer_batch_size, length_tokenizer.max_pending, 'fast lengths-only' if length_tokenizer.fast else 'serial tokenizer fallback')
+        if dataset.batch_size == 1:
+            logger.info('Caption-length grouping cannot reduce batch padding at dataset batch_size=1. Remove --enable_caption_length_bucketing to bypass this startup scan. Dataset-config batch_size overrides --train_batch_size.')
+
+        def log_progress(force=False):
+            nonlocal last_progress
+            now = time.monotonic()
+            if force or now - last_progress >= 5:
+                elapsed = now - started
+                logger.info('Jina caption lengths: %d/%d samples scanned, %d variants tokenized, %d cache hits, %.1fs elapsed.', samples_processed, len(image_keys), candidates_tokenized, cache_hits, elapsed)
+                last_progress = now
+
+        def collect_tokenization_result():
+            nonlocal candidates_tokenized
+            (future, keys, weights) = tokenization_jobs.popleft()
+            lengths = future.result()
+            if len(lengths) != len(keys):
+                raise RuntimeError('Jina tokenizer returned an unexpected batch size while estimating caption lengths.')
+            for (key, weight, token_length) in zip(keys, weights, lengths):
+                expected_chunks_by_key[key] += weight * max(1, math.ceil(token_length / 77))
+                if cache is not None:
+                    remaining_candidates[key] -= 1
+                    if remaining_candidates[key] == 0:
+                        fingerprint = cache_fingerprints.pop(key)
+                        cache.put(fingerprint, expected_chunks_by_key[key], candidate_counts_by_key[key])
+                        in_flight_fingerprints.pop(fingerprint)
+                        for duplicate in duplicate_keys.pop(key, ()):
+                            expected_chunks_by_key[duplicate] = expected_chunks_by_key[key]
+                            candidate_counts_by_key[duplicate] = candidate_counts_by_key[key]
+                        del remaining_candidates[key]
+            candidates_tokenized += len(keys)
+            log_progress()
+
+        def collect_ready_results():
+            while tokenization_jobs and tokenization_jobs[0][0].done():
+                collect_tokenization_result()
+
+        def tokenize_pending_candidates():
+            if not pending_texts:
+                return
+            tokenization_jobs.append((length_tokenizer.submit(list(pending_texts)), list(pending_keys), list(pending_weights)))
+            pending_texts.clear()
+            pending_keys.clear()
+            pending_weights.clear()
+            if len(tokenization_jobs) >= length_tokenizer.max_pending:
+                collect_tokenization_result()
+            collect_ready_results()
+        try:
+            for key in image_keys:
+                collect_ready_results()
+                if cache is not None:
+                    fingerprint = cache.fingerprint(dataset.image_data[key], dataset.image_to_subset[key])
+                    cached = cache.get(fingerprint)
+                    if cached is not None:
+                        (expected_chunks_by_key[key], candidate_counts_by_key[key]) = cached
+                        cache_hits += 1
+                        samples_processed += 1
+                        log_progress()
+                        continue
+                    if fingerprint in in_flight_fingerprints:
+                        primary = in_flight_fingerprints[fingerprint]
+                        duplicate_keys.setdefault(primary, []).append(key)
+                        cache_hits += 1
+                        samples_processed += 1
+                        log_progress()
+                        continue
+                    cache_fingerprints[key] = fingerprint
+                    in_flight_fingerprints[fingerprint] = key
+                candidates = _caption_candidates_for_length_bucketing(dataset.image_data[key], dataset.image_to_subset[key])
+                candidate_counts_by_key[key] = len(candidates)
+                if cache is not None:
+                    remaining_candidates[key] = len(candidates)
+                for (text, probability) in candidates:
+                    pending_texts.append(text)
+                    pending_keys.append(key)
+                    pending_weights.append(probability)
+                    if len(pending_texts) >= tokenizer_batch_size:
+                        tokenize_pending_candidates()
+                samples_processed += 1
+                log_progress()
+            tokenize_pending_candidates()
+            while tokenization_jobs:
+                collect_tokenization_result()
+            log_progress(force=True)
+        finally:
+            try:
+                length_tokenizer.close()
+            finally:
+                if cache is not None:
+                    cache.close()
+        length_chunks_by_key = {key: max(1, math.ceil(expected_chunks_by_key[key] - 1e-12)) for key in image_keys}
+
+        def estimated_padded_positions():
+            total = 0
+            for bucket in dataset.bucket_manager.buckets:
+                for batch_start in range(0, len(bucket), dataset.batch_size):
+                    batch_keys = bucket[batch_start:batch_start + dataset.batch_size]
+                    if batch_keys:
+                        total += max((length_chunks_by_key.get(key, 1) for key in batch_keys)) * 77 * len(batch_keys)
+            return total
+        baseline_padded_tokens = estimated_padded_positions()
+        dataset.caption_length_bucketing_enabled = True
+        dataset.caption_length_bucket_window_batches = window_batches
+        dataset.caption_length_chunks_by_key = length_chunks_by_key
+        dataset.shuffle_buckets()
+        weighted_counts = {}
+        total_occurrences = 0
+        estimated_padded_tokens = 0
+        for bucket in dataset.bucket_manager.buckets:
+            for start in range(0, len(bucket), dataset.batch_size):
+                batch_keys = bucket[start:start + dataset.batch_size]
+                if not batch_keys:
+                    continue
+                batch_chunks = max((length_chunks_by_key.get(key, 1) for key in batch_keys))
+                estimated_padded_tokens += batch_chunks * 77 * len(batch_keys)
+                for key in batch_keys:
+                    chunks = length_chunks_by_key.get(key, 1)
+                    weighted_counts[chunks] = weighted_counts.get(chunks, 0) + 1
+                    total_occurrences += 1
+        distribution = ', '.join((f'{chunks * 77}:{count}' for (chunks, count) in sorted(weighted_counts.items())))
+        stats = {'samples_with_repeats': total_occurrences, 'window_batches': window_batches, 'multi_format_samples': sum((count > 1 for count in candidate_counts_by_key.values())), 'format_candidates_tokenized': sum(candidate_counts_by_key.values()), 'format_candidates_tokenized_this_run': candidates_tokenized, 'caption_length_cache_hits': cache_hits, 'caption_length_scan_workers': length_tokenizer.workers, 'baseline_estimated_padded_tokens': baseline_padded_tokens, 'estimated_padded_tokens': estimated_padded_tokens, 'chunk_distribution': dict(sorted(weighted_counts.items()))}
+        dataset.caption_length_bucketing_stats = stats
+        configured.append(stats)
+        logger.info('Enabled Jina caption-length sortish bucketing: samples_with_repeats=%d, batch_size=%d, local_window=%d batches, multi_format_samples=%d, format_candidates=%d, estimated padded positions=%d -> %d (%.1f%% reduction), position_distribution={%s}. Resolution buckets, repeats, sampling weights and epoch length are unchanged.', total_occurrences, dataset.batch_size, window_batches, stats['multi_format_samples'], stats['format_candidates_tokenized'], baseline_padded_tokens, estimated_padded_tokens, 0.0 if baseline_padded_tokens == 0 else 100.0 * (baseline_padded_tokens - estimated_padded_tokens) / baseline_padded_tokens, distribution)
+    return configured

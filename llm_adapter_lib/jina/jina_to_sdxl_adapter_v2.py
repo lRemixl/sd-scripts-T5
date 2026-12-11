@@ -5,6 +5,37 @@ import logging
 
 logger = logging.getLogger("LLM-SDXL-Adapter")
 
+
+def _eager_attention_for_oversized_folded_batch(q, k, v, dropout_p, training):
+    """Run the V3 layer-fusion fallback outside TorchInductor.
+
+    V3 folds batch and text positions into the attention batch dimension.  For
+    a 64 x 1078 input that dimension is 68,992, which is too large for a grid
+    dimension used by CUDA Flash Attention.  Merely spelling this as explicit
+    matmul/softmax/matmul is insufficient: Inductor recognizes the pattern and
+    lowers it back to Flash Attention.  This function is therefore marked as a
+    compiler-disabled region below.
+    """
+
+    attn_scores = torch.matmul(q, k.transpose(-2, -1)) / (q.shape[-1] ** 0.5)
+    attn_probs = F.softmax(attn_scores, dim=-1)
+    if dropout_p:
+        attn_probs = F.dropout(attn_probs, p=dropout_p, training=training)
+    return torch.matmul(attn_probs, v)
+
+
+# Keep compatibility with PyTorch releases where the public torch.compiler
+# namespace did not yet expose disable().  This is intentionally applied only
+# to the rare oversized layer-fusion fallback, not to the adapter as a whole.
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    _eager_attention_for_oversized_folded_batch = torch.compiler.disable(
+        _eager_attention_for_oversized_folded_batch
+    )
+elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+    _eager_attention_for_oversized_folded_batch = torch._dynamo.disable(
+        _eager_attention_for_oversized_folded_batch
+    )
+
 def pad_to_length(tensor, target_length, dim=1, value=0):
     """Universal function for padding tensors"""
     current_length = tensor.size(dim)
@@ -100,11 +131,13 @@ class ExplicitMultiheadAttention(nn.Module):
         # ordinary V2/V3 sequence path remains on fused SDPA.
         sdpa_grid_limit = 65535
         if attn_mask is None and batch_size * self.num_heads > sdpa_grid_limit:
-            attn_scores = torch.matmul(q, k.transpose(-2, -1)) / (self.head_dim ** 0.5)
-            attn_probs = F.softmax(attn_scores, dim=-1)
-            if dropout_p:
-                attn_probs = F.dropout(attn_probs, p=dropout_p, training=True)
-            attn_output = torch.matmul(attn_probs, v)
+            attn_output = _eager_attention_for_oversized_folded_batch(
+                q,
+                k,
+                v,
+                dropout_p,
+                self.training,
+            )
         else:
             # It automatically scales queries by 1 / sqrt(head_dim).
             attn_output = F.scaled_dot_product_attention(
@@ -207,8 +240,10 @@ class JinaToSDXLAdapterV2(nn.Module):
                  n_attention_blocks=4,   # Set to 0 if you only want pure MLP projection
                  num_heads=16,
                  dropout=0,
-                 max_seq_len=512): # 
+                 max_seq_len=512,
+                 fp32_compute=False):
         super().__init__()
+        self.fp32_compute = bool(fp32_compute)
         
         # 1. Sequence Projection (Variable Length: LLM Dim -> SDXL Seq Dim)
         # Deep MLP ensures sophisticated cross-channel mapping 
@@ -244,6 +279,16 @@ class JinaToSDXLAdapterV2(nn.Module):
 
 
     def forward(self, jina_hidden_states, jina_mean_pooled_state, attention_mask=None):
+        # This must be inside forward: Accelerate can enable autocast again
+        # around a prepared module even when its caller disabled autocast.
+        if self.fp32_compute:
+            with torch.autocast(device_type=jina_hidden_states.device.type, enabled=False):
+                return self._forward_impl(
+                    jina_hidden_states.float(), jina_mean_pooled_state.float(), attention_mask
+                )
+        return self._forward_impl(jina_hidden_states, jina_mean_pooled_state, attention_mask)
+
+    def _forward_impl(self, jina_hidden_states, jina_mean_pooled_state, attention_mask=None):
         """
         jina_hidden_states: (Batch, Seq_Len, 1024)
         jina_mean_pooled_state: (Batch, 1024) - Generated via Jina's mean_pooling
@@ -268,4 +313,3 @@ class JinaToSDXLAdapterV2(nn.Module):
 
 
         return hidden_states, pooled_output
-

@@ -7,7 +7,7 @@ import math
 import os
 from typing import Dict, List, Optional, Tuple, Type, Union
 from diffusers import AutoencoderKL
-from transformers import CLIPTextModel
+from library.transformers_compat import CLIPTextModel
 import numpy as np
 import torch
 import re
@@ -491,6 +491,7 @@ def create_network(
         conv_block_alphas=conv_block_alphas,
         varbose=True,
         is_sdxl=is_sdxl,
+        adapter_target_modules=kwargs.get("adapter_target_modules"),
     )
 
     loraplus_lr_ratio = kwargs.get("loraplus_lr_ratio", None)
@@ -848,6 +849,7 @@ def create_network_from_weights(multiplier, file, vae, text_encoder, unet, weigh
         modules_alpha=modules_alpha,
         module_class=module_class,
         is_sdxl=is_sdxl,
+        adapter_target_modules=kwargs.get("adapter_target_modules"),
     )
 
     # block lr
@@ -895,6 +897,7 @@ class LoRANetwork(torch.nn.Module):
         module_class: Type[object] = LoRAModule,
         varbose: Optional[bool] = False,
         is_sdxl: Optional[bool] = False,
+        adapter_target_modules=None,
     ) -> None:
         """
         LoRA network: すごく引数が多いが、パターンは以下の通り
@@ -959,15 +962,22 @@ class LoRANetwork(torch.nn.Module):
             )
             loras = []
             skipped = []
+            if root_module is None:
+                return loras, skipped
+            is_adapter = root_module.__class__.__name__ in ("JinaToSDXLAdapterV2", "JinaToSDXLAdapterV3")
+            if is_adapter:
+                from library.jina_conditioning import resolve_adapter_targets
+                selected = set(adapter_target_modules or resolve_adapter_targets(root_module))
             for name, module in root_module.named_modules():
-                if module.__class__.__name__ in target_replace_modules:
-                    for child_name, child_module in module.named_modules():
+                if (name in selected) if is_adapter else (module.__class__.__name__ in target_replace_modules):
+                    children = [("", module)] if is_adapter else module.named_modules()
+                    for child_name, child_module in children:
                         is_linear = child_module.__class__.__name__ == "Linear"
                         is_conv2d = child_module.__class__.__name__ == "Conv2d"
                         is_conv2d_1x1 = is_conv2d and child_module.kernel_size == (1, 1)
 
                         if is_linear or is_conv2d:
-                            lora_name = prefix + "." + name + "." + child_name
+                            lora_name = prefix + "." + name + ("." + child_name if child_name else "")
                             lora_name = lora_name.replace(".", "_")
 
                             dim = None

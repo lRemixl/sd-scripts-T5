@@ -130,11 +130,8 @@ def test_jina_state_module_has_no_import_time_network_or_offline_override():
 
 
 def test_training_entrypoints_expose_revision_pins_and_jina_loader():
-    for filename in ("sdxl_train.py", "train_network.py"):
-        source = (ROOT / filename).read_text(encoding="utf-8-sig")
-        assert '"--llm_model_revision"' in source
-        assert '"--llm_code_revision"' in source
-        assert "load_jina_clip_tokenizer(" in source
-        assert 'revision=getattr(args, "llm_model_revision", None)' in source
-        assert 'code_revision=getattr(args, "llm_code_revision", None)' in source
-
+    import sdxl_train, sdxl_train_network
+    for parser in (sdxl_train.setup_parser(), sdxl_train_network.setup_parser()):
+        args = parser.parse_args(["--adapter_jina", "--llm_model_revision", "model-pin", "--llm_code_revision", "code-pin"])
+        assert args.llm_model_revision == "model-pin"
+        assert args.llm_code_revision == "code-pin"

@@ -1,0 +1,126 @@
+# Example LoRA training Config
+
+[additional_network_arguments]
+unet_lr = 2e-4
+text_encoder_lr = 0
+network_train_unet_only = true
+# To train adapter LoRA too, not Recommended, change BOTH the settings above, e.g
+# text_encoder_lr = 1e-6
+# network_train_unet_only = false
+network_dim = 16 
+network_alpha = 16
+network_module = "lycoris.kohya"
+network_args = ['algo=locon', 'preset=full-no-shared-timestep', 'conv_dim=0', 'conv_alpha=0.0', 'train_norm=False', 'use_scalar=False']
+# Change network_dim, alpha, conv_dim, alpha, ...etc as needed.
+# Change preset as needed, e.g preset=full
+
+[optimizer_arguments]
+lr_scheduler = "cosine"
+lr_warmup_steps = 100 # should be ~5-10% of steps
+optimizer_type = "AdamW8bit" # bitsandbytes, use "AdamW" if you have enough VRAM (uses marginally more VRAM)
+optimizer_args = ['eps=1e-8', 'betas=0.9,0.998, 'weight_decay=0.01']
+max_grad_norm = 1.0
+
+[training_arguments]
+max_train_epochs = 20
+save_every_n_epochs = 1
+save_last_n_epochs = 20
+
+# Fixed step amount instead 
+# max_train_steps = 2000
+# save_every_n_steps = 100
+
+loss_type = "l2"
+train_batch_size = 8
+vae_batch_size = 8 # Latent-cache encoding 
+seed = 420
+max_token_length = 512 
+max_data_loader_n_workers = 1
+pin_memory = true
+# protected_tags_file = "[PATH_TO_PROTECTED_TAGS_TXT]"
+
+save_precision = "bf16"
+mixed_precision = "bf16"
+full_bf16 = false
+output_dir = "[OUTPUT_DIR]"
+output_name = "[OUTPUT_NAME]"
+
+[model_arguments]
+pretrained_model_name_or_path = "[PATH_TO_MUGEN_JINA_MODEL_SAFETENSORS]"
+vae = "[PATH_TO_FLUX2_VAE_DIRECTORY]"
+v2 = false
+gradient_checkpointing = true
+gradient_accumulation_steps = 1
+sdpa = true
+
+[jina_arguments]
+adapter_jina = true 
+llm_model_path = "jinaai/jina-clip-v2"
+llm_adapter_path = "[PATH_TO_JINA_V3_ADAPTER_SAFETENSORS]"
+jina_adapter_version = "v3"
+torch_compile_jina_adapter = false # Optional; slower first couple steps, faster after
+# jina_adapter_fp32 = true # Optional; uses slightly more VRAM
+
+[artist_conditioning_arguments]
+# Create a NEW artist conditioning library: leave the artist_conditioning_library_path commented and supply BOTH CLIP-L and CLIP-G
+# Startup scans captions in the artist-enabled subsets in dataset-config.toml.
+# Use Mugen CLIPs
+artist_conditioning_clip_l_path = "[PATH_TO_MUGEN_CLIP_L_SAFETENSORS]"
+artist_conditioning_clip_g_path = "[PATH_TO_MUGEN_CLIP_G_SAFETENSORS]"
+artist_conditioning_batch_size = 16
+artist_conditioning_device = "auto"
+
+# to EXTEND an existing artist conditioning library, only missing dataset artists are encoded.
+# artist_conditioning_library_path = "[PATH_TO_EXISTING_ARTIST_LIBRARY_SAFETENSORS]"
+# If it contains ComfyUI sidecar additions, also enable below (most likely won't, so leave it commented)
+# artist_conditioning_consolidate = true
+
+# Change the new artist conditioning library's output pathj
+# artist_conditioning_library_output_path = "[PATH_TO_NEW_ARTIST_LIBRARY_SAFETENSORS]"
+
+
+[saving_arguments]
+save_model_as = "safetensors"
+
+[dataset_arguments]
+cache_latents = true
+cache_latents_to_disk = true
+vae_type = "flux2"
+latent_channels = 32
+vae_custom_scale = 0.6043
+vae_custom_shift = 0.0760
+# enable_caption_length_bucketing = true
+# caption_length_bucket_window_batches = 4
+
+[flow_arguments]
+flow_model = true # REQUIRED for MugenJina
+flow_continuous_timesteps = true # should always be ENABLED
+
+# High noise biased timestep distribution
+# Change as needed
+flow_timestep_distribution = "logit_normal_uniform" # logit_normal_fronted, logit_normal , uniform
+flow_logit_mean = 1.0
+flow_logit_std = 0.95
+flow_cutoff_rescale = true
+flow_cutoff_sigmas = 0.95
+flow_uniform_mix_ratio = 0.1
+flow_uniform_static_ratio = 1.0
+flow_full_noise_ratio = 0.001
+# flow_use_ot = true
+# flow_ot_cost = 'squared_euclidean'
+
+
+[pyramid_noise_settings]
+multires_noise_iterations = 6
+multires_noise_discount = 0.3
+multires_noise_probability = 0.3
+
+[input_perturbation_arguments]
+# Light input pertubation
+#flow_input_perturbation_mode = "capped_accumulated_error"
+#flow_input_perturbation_sigma_max_ratio = 0.15 # Caps input pertubation RMS to current_sigma * 0.15
+#flow_input_perturbation_accumulation_power = 0.7
+#ip_noise_distribution = "gaussian"
+#ip_noise_gamma = 0.2
+#ip_noise_gamma_probability = 0.75
+#ip_noise_sigma_min = 0.1

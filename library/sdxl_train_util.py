@@ -48,12 +48,15 @@ def load_target_model(args, accelerator, model_version: str, weight_dtype):
                 accelerator.device if args.lowram else "cpu",
                 model_dtype,
                 args.disable_mmap_load_safetensors,
+                skip_text_encoders=bool(getattr(args, "adapter_jina", False)),
             )
 
             # work on low-ram device
             if args.lowram:
-                text_encoder1.to(accelerator.device)
-                text_encoder2.to(accelerator.device)
+                if text_encoder1 is not None:
+                    text_encoder1.to(accelerator.device)
+                if text_encoder2 is not None:
+                    text_encoder2.to(accelerator.device)
                 unet.to(accelerator.device)
                 vae.to(accelerator.device)
 
@@ -64,7 +67,7 @@ def load_target_model(args, accelerator, model_version: str, weight_dtype):
 
 
 def _load_target_model(
-    name_or_path: str, vae_path: Optional[str], model_version: str, weight_dtype, device="cpu", model_dtype=None, disable_mmap=False
+    name_or_path: str, vae_path: Optional[str], model_version: str, weight_dtype, device="cpu", model_dtype=None, disable_mmap=False, skip_text_encoders=False
 ):
     # model_dtype only work with full fp16/bf16
     name_or_path = os.readlink(name_or_path) if os.path.islink(name_or_path) else name_or_path
@@ -79,22 +82,23 @@ def _load_target_model(
             unet,
             logit_scale,
             ckpt_info,
-        ) = sdxl_model_util.load_models_from_sdxl_checkpoint(model_version, name_or_path, device, model_dtype, disable_mmap)
+        ) = sdxl_model_util.load_models_from_sdxl_checkpoint(model_version, name_or_path, device, model_dtype, disable_mmap, skip_text_encoders=skip_text_encoders)
     else:
         # Diffusers model is loaded to CPU
         from diffusers import StableDiffusionXLPipeline
 
+        encoder_kwargs = dict(text_encoder=None, text_encoder_2=None, tokenizer_2=None) if skip_text_encoders else {}
         variant = "fp16" if weight_dtype == torch.float16 else None
         logger.info(f"load Diffusers pretrained models: {name_or_path}, variant={variant}")
         try:
             try:
                 pipe = StableDiffusionXLPipeline.from_pretrained(
-                    name_or_path, torch_dtype=model_dtype, variant=variant, tokenizer=None
+                    name_or_path, torch_dtype=model_dtype, variant=variant, tokenizer=None, **encoder_kwargs
                 )
             except EnvironmentError as ex:
                 if variant is not None:
                     logger.info("try to load fp32 model")
-                    pipe = StableDiffusionXLPipeline.from_pretrained(name_or_path, variant=None, tokenizer=None)
+                    pipe = StableDiffusionXLPipeline.from_pretrained(name_or_path, variant=None, tokenizer=None, **encoder_kwargs)
                 else:
                     raise ex
         except EnvironmentError as ex:
@@ -107,9 +111,9 @@ def _load_target_model(
         text_encoder2 = pipe.text_encoder_2
 
         # convert to fp32 for cache text_encoders outputs
-        if text_encoder1.dtype != torch.float32:
+        if text_encoder1 is not None and text_encoder1.dtype != torch.float32:
             text_encoder1 = text_encoder1.to(dtype=torch.float32)
-        if text_encoder2.dtype != torch.float32:
+        if text_encoder2 is not None and text_encoder2.dtype != torch.float32:
             text_encoder2 = text_encoder2.to(dtype=torch.float32)
 
         vae = pipe.vae
@@ -120,6 +124,11 @@ def _load_target_model(
         state_dict = sdxl_model_util.convert_diffusers_unet_state_dict_to_sdxl(unet.state_dict())
         with init_empty_weights():
             unet = sdxl_original_unet.SdxlUNet2DConditionModel()  # overwrite unet
+        if skip_text_encoders and "input_blocks.0.0.weight" in state_dict:
+            channels = state_dict["input_blocks.0.0.weight"].shape[1]
+            if channels != 4:
+                from library.custom_sdxl_utils import patch_unet_for_latent_channels
+                unet = patch_unet_for_latent_channels(unet, channels)
         sdxl_model_util._load_state_dict_on_device(unet, state_dict, device=device, dtype=model_dtype)
         logger.info("U-Net converted to original U-Net")
 
@@ -234,6 +243,9 @@ def save_sd_model_on_train_end(
 ):
     def sd_saver(ckpt_file, epoch_no, global_step):
         sai_metadata = train_util.get_sai_model_spec(None, args, True, False, False, is_stable_diffusion_ckpt=True)
+        from library import latent_dino_loss, multires_noise
+        sai_metadata.update(latent_dino_loss.training_metadata(args))
+        sai_metadata.update(multires_noise.training_metadata(args))
         sdxl_model_util.save_stable_diffusion_checkpoint(
             ckpt_file,
             text_encoder1,
@@ -287,6 +299,9 @@ def save_sd_model_on_epoch_end_or_stepwise(
 ):
     def sd_saver(ckpt_file, epoch_no, global_step):
         sai_metadata = train_util.get_sai_model_spec(None, args, True, False, False, is_stable_diffusion_ckpt=True)
+        from library import latent_dino_loss, multires_noise
+        sai_metadata.update(latent_dino_loss.training_metadata(args))
+        sai_metadata.update(multires_noise.training_metadata(args))
         sdxl_model_util.save_stable_diffusion_checkpoint(
             ckpt_file,
             text_encoder1,

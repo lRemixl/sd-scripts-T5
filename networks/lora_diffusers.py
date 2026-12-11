@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 from diffusers import UNet2DConditionModel
 import numpy as np
 from tqdm import tqdm
-from transformers import CLIPTextModel
+from library.transformers_compat import CLIPTextModel
 
 import torch
 from library.device_utils import init_ipex, get_preferred_device

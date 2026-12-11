@@ -1,3 +1,11 @@
+# SDXL RF / Flux 2 VAE training with Jina CLIP v2
+
+
+Start with **[training guide](docs/jina_training.md)** and
+**[configuration examples](config_examples/jina)**.
+Optional [V2 latent-DINO encoding/loss](docs/latent_dino_lora_loss.md)
+The original RF/Flux 2 readme below.
+
 ### What for?
 
 SDXL-based models ([NoobAI-XL](https://civitai.com/models/833294?modelVersionId=1190596)) converted to Rectified flow / RF and more:

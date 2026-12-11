@@ -414,4 +414,3 @@ __all__ = [
     "repair_jina_clip_nonpersistent_buffers",
     "validate_jina_clip_tokenizer",
 ]
-

@@ -14,7 +14,7 @@ import os
 import random
 from typing import Dict, List, Optional, Tuple, Type, Union
 from diffusers import AutoencoderKL
-from transformers import CLIPTextModel
+from library.transformers_compat import CLIPTextModel
 import torch
 from torch import nn
 from library.utils import setup_logging

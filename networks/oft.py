@@ -5,7 +5,7 @@ import os
 from typing import Dict, List, Optional, Tuple, Type, Union
 from diffusers import AutoencoderKL
 import einops
-from transformers import CLIPTextModel
+from library.transformers_compat import CLIPTextModel
 import numpy as np
 import torch
 import torch.nn.functional as F
